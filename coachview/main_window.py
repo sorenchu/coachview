@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .toolbars import StyleToolBar, ToolsToolBar
 from .video_view import VideoOverlayView
 
 SPEEDS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -49,6 +50,7 @@ class MainWindow(QMainWindow):
         self.player.setVideoOutput(self.view.video_item)
 
         self._build_controls()
+        self._build_toolbars()
         self._build_menu()
         self._build_shortcuts()
 
@@ -57,7 +59,10 @@ class MainWindow(QMainWindow):
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.metaDataChanged.connect(self._on_metadata_changed)
         self.player.errorOccurred.connect(self._on_error)
-        self.view.drawingChanged.connect(self._update_draw_buttons)
+        self.view.annotationsChanged.connect(self._update_edit_actions)
+        self.view.frameRequested.connect(self.go_to_frame)
+        self.view.selectionStyleChanged.connect(self.style_bar.show_style)
+        self.view.scene().selectionChanged.connect(self._update_edit_actions)
 
         self._on_state_changed(self.player.playbackState())
         self._set_media_controls_enabled(False)
@@ -101,14 +106,10 @@ class MainWindow(QMainWindow):
         self.play_mode_combo.setToolTip("Qué hacer con los dibujos del fotograma pausado al reanudar")
 
         self.mode_label = QLabel()
-        self.undo_btn = QPushButton("Deshacer")
-        self.undo_btn.clicked.connect(self.view.undo)
-        self.clear_btn = QPushButton("Borrar fotograma")
-        self.clear_btn.clicked.connect(self.view.clear_current_frame)
 
         # Keep keyboard focus off the controls so Space/arrows always reach our shortcuts.
         for w in (self.play_btn, self.prev_frame_btn, self.next_frame_btn, self.seek_slider,
-                  self.speed_combo, self.play_mode_combo, self.undo_btn, self.clear_btn):
+                  self.speed_combo, self.play_mode_combo):
             w.setFocusPolicy(Qt.NoFocus)
 
         transport = QHBoxLayout()
@@ -125,8 +126,6 @@ class MainWindow(QMainWindow):
         drawing.addWidget(self.frame_label)
         drawing.addStretch(1)
         drawing.addWidget(self.play_mode_combo)
-        drawing.addWidget(self.undo_btn)
-        drawing.addWidget(self.clear_btn)
 
         layout = QVBoxLayout()
         layout.setContentsMargins(6, 6, 6, 6)
@@ -137,6 +136,36 @@ class MainWindow(QMainWindow):
         central = QWidget()
         central.setLayout(layout)
         self.setCentralWidget(central)
+
+    def _build_toolbars(self):
+        self.tools_bar = ToolsToolBar(self)
+        self.tools_bar.toolChanged.connect(self.view.set_tool)
+        self.tools_bar.set_tool(self.view.tool_name())
+        self.addToolBar(Qt.LeftToolBarArea, self.tools_bar)
+
+        self.style_bar = StyleToolBar(self.view.style, self)
+        self.style_bar.styleFieldChanged.connect(self.view.set_style_field)
+        self.addToolBar(Qt.TopToolBarArea, self.style_bar)
+
+        self.undo_action = QAction("↶ Deshacer", self)
+        self.undo_action.setShortcut(QKeySequence.Undo)
+        self.undo_action.triggered.connect(self.view.undo)
+        self.redo_action = QAction("↷ Rehacer", self)
+        self.redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Y")])
+        self.redo_action.triggered.connect(self.view.redo)
+        self.delete_action = QAction("✕ Eliminar", self)
+        self.delete_action.setShortcut(QKeySequence.Delete)
+        self.delete_action.setToolTip("Eliminar la selección (Supr)")
+        self.delete_action.triggered.connect(self.view.delete_selected)
+        self.clear_frame_action = QAction("Borrar fotograma", self)
+        self.clear_frame_action.setToolTip("Eliminar todos los dibujos de este fotograma")
+        self.clear_frame_action.triggered.connect(self.view.clear_current_frame)
+        for action in (self.undo_action, self.redo_action, self.delete_action, self.clear_frame_action):
+            self.style_bar.addAction(action)
+        self.view.undo_stack.canUndoChanged.connect(self.undo_action.setEnabled)
+        self.view.undo_stack.canRedoChanged.connect(self.redo_action.setEnabled)
+        self.undo_action.setEnabled(False)
+        self.redo_action.setEnabled(False)
 
     def _build_menu(self):
         open_action = QAction("&Abrir vídeo…", self)
@@ -151,11 +180,14 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(quit_action)
 
+        edit_menu = self.menuBar().addMenu("&Editar")
+        for action in (self.undo_action, self.redo_action, self.delete_action, self.clear_frame_action):
+            edit_menu.addAction(action)
+
     def _build_shortcuts(self):
         QShortcut(Qt.Key_Space, self, self.toggle_play)
         QShortcut(Qt.Key_Left, self, lambda: self.step_frames(-1))
         QShortcut(Qt.Key_Right, self, lambda: self.step_frames(1))
-        QShortcut(QKeySequence.Undo, self, self.view.undo)
 
     # --- media --------------------------------------------------------------
 
@@ -193,6 +225,11 @@ class MainWindow(QMainWindow):
     def frame_at(self, position_ms: int) -> int:
         return int(position_ms / self.frame_ms + 0.5)
 
+    def go_to_frame(self, frame: int):
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        self.player.setPosition(round(frame * self.frame_ms))
+
     def step_frames(self, delta: int):
         if self.player.source().isEmpty():
             return
@@ -222,7 +259,7 @@ class MainWindow(QMainWindow):
 
         self.mode_label.setText("✏️ Modo dibujo" if self.view.drawing_enabled() else "▶ Reproduciendo"
                                 if playing else "")
-        self._update_draw_buttons()
+        self._update_edit_actions()
 
     def _on_position_changed(self, position: int):
         if not self._seeking:
@@ -234,11 +271,11 @@ class MainWindow(QMainWindow):
         # so we only track the frame when paused.
         if self.player.playbackState() != QMediaPlayer.PlayingState:
             self.view.set_current_frame(frame)
-            self._update_draw_buttons()
 
     def _on_duration_changed(self, duration: int):
         self.seek_slider.setRange(0, duration)
         self.seek_slider.setPageStep(max(1000, duration // 20))
+        self.time_label.setText(f"{format_ms(self.player.position())} / {format_ms(duration)}")
 
     def _on_metadata_changed(self):
         fps = self.player.metaData().value(QMediaMetaData.VideoFrameRate)
@@ -258,7 +295,7 @@ class MainWindow(QMainWindow):
         self._seeking = False
         self.player.setPosition(self.seek_slider.value())
 
-    def _update_draw_buttons(self):
-        enabled = self.view.drawing_enabled() and self.view.current_frame_has_drawings()
-        self.undo_btn.setEnabled(enabled)
-        self.clear_btn.setEnabled(enabled)
+    def _update_edit_actions(self):
+        editing = self.view.drawing_enabled()
+        self.delete_action.setEnabled(editing and bool(self.view.selected_annotations()))
+        self.clear_frame_action.setEnabled(editing and self.view.current_frame_has_drawings())
