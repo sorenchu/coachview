@@ -7,13 +7,21 @@ builds a preview item directly in the scene, and hands it to
 
 import math
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
-from PySide6.QtGui import QPainterPath, QPolygonF
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor
 
-from .annotations import ShapeAnnotation, SpotlightItem, TextAnnotation
+from .annotations import Style, TextAnnotation, create_shape
 
 MIN_SIZE = 3  # in units; smaller drags are treated as accidental clicks
 CLOSE_DISTANCE = 12  # screen pixels to the first vertex that closes a polygon
+CALIBRATION_STYLE = Style(color=QColor("#ffcc00"), width=3, dashed=True)
+
+TOOL_LABELS = {
+    "freehand": "Lápiz", "line": "Línea", "arrow": "Flecha", "curve": "Curva",
+    "curve_arrow": "Flecha curva", "rect": "Rectángulo", "ellipse": "Elipse",
+    "polygon": "Polígono", "spotlight": "Foco", "spotlight_polygon": "Foco poligonal",
+    "distance": "Distancia", "angle": "Ángulo", "area": "Área",
+}
 
 
 def snap_angle(start: QPointF, end: QPointF, step_deg=15) -> QPointF:
@@ -22,12 +30,10 @@ def snap_angle(start: QPointF, end: QPointF, step_deg=15) -> QPointF:
     return line.p2()
 
 
-def drag_rect(start: QPointF, end: QPointF, square: bool) -> QRectF:
-    if square:
-        side = max(abs(end.x() - start.x()), abs(end.y() - start.y()))
-        end = QPointF(start.x() + math.copysign(side, end.x() - start.x()),
-                      start.y() + math.copysign(side, end.y() - start.y()))
-    return QRectF(start, end).normalized()
+def square_corner(start: QPointF, end: QPointF) -> QPointF:
+    side = max(abs(end.x() - start.x()), abs(end.y() - start.y()))
+    return QPointF(start.x() + math.copysign(side, end.x() - start.x()),
+                   start.y() + math.copysign(side, end.y() - start.y()))
 
 
 class Tool:
@@ -61,17 +67,18 @@ class Tool:
             self.item.scene().removeItem(self.item)
         self.item = None
 
-    def _start(self, item):
-        self.item = item
-        self.view.scene().addItem(item)
+    def _new(self, kind, points, closed=None, style=None):
+        v = self.view
+        self.item = create_shape(kind, points, style or v.style, v.unit, v.calibration, closed)
+        v.scene().addItem(self.item)
 
-    def _commit(self, text):
+    def _commit(self):
         item, self.item = self.item, None
-        self.view.commit_new(item, text)
+        self.view.commit_new(item, TOOL_LABELS.get(item.kind, item.kind))
 
-    def _too_small(self, rect: QRectF) -> bool:
+    def _too_small(self, a: QPointF, b: QPointF) -> bool:
         limit = MIN_SIZE * self.view.unit
-        return rect.width() < limit and rect.height() < limit
+        return abs(b.x() - a.x()) < limit and abs(b.y() - a.y()) < limit
 
 
 class SelectTool(Tool):
@@ -81,42 +88,37 @@ class SelectTool(Tool):
 
 class PenTool(Tool):
     def press(self, pos, modifiers):
-        path = QPainterPath(pos)
-        self._last = pos
-        self._start(ShapeAnnotation(path, self.view.style, self.view.unit))
+        self._new("freehand", [pos])
         return True
 
     def move(self, pos, modifiers):
         if self.item is None:
             return False
-        if QLineF(self._last, pos).length() >= 1.5 * self.view.unit:
-            path = self.item.path()
-            path.lineTo(pos)
-            self.item.set_path(path)
-            self._last = pos
+        points = self.item.points()
+        if QLineF(points[-1], pos).length() >= 1.5 * self.view.unit:
+            self.item.set_points(points + [pos])
         return True
 
     def release(self, pos, modifiers):
         if self.item is None:
             return False
-        path = self.item.path()
-        if path.elementCount() < 2:
-            path.lineTo(pos + QPointF(0.01, 0))  # a click leaves a dot
-            self.item.set_path(path)
-        self._commit("Lápiz")
+        points = self.item.points()
+        if len(points) < 2:
+            self.item.set_points(points + [pos + QPointF(0.01, 0)])  # a click leaves a dot
+        self._commit()
         return True
 
 
-class LineTool(Tool):
-    def __init__(self, view, arrow):
+class SegmentTool(Tool):
+    """Drag a straight two-point shape: line, arrow, distance. Shift snaps to 15°."""
+
+    def __init__(self, view, kind):
         super().__init__(view)
-        self.arrow = arrow
+        self.kind = kind
 
     def press(self, pos, modifiers):
         self._origin = pos
-        path = QPainterPath(pos)
-        path.lineTo(pos)
-        self._start(ShapeAnnotation(path, self.view.style, self.view.unit, arrow=self.arrow))
+        self._new(self.kind, [pos, pos])
         return True
 
     def move(self, pos, modifiers):
@@ -124,37 +126,57 @@ class LineTool(Tool):
             return False
         if modifiers & Qt.ShiftModifier:
             pos = snap_angle(self._origin, pos)
-        path = QPainterPath(self._origin)
-        path.lineTo(pos)
-        self.item.set_path(path)
+        self.item.set_points([self._origin, pos])
         return True
 
     def release(self, pos, modifiers):
         if self.item is None:
             return False
-        if self._too_small(self.item.path().boundingRect()):
+        a, b = self.item.points()
+        if self._too_small(a, b):
             self.cancel()
         else:
-            self._commit("Flecha" if self.arrow else "Línea")
+            self._finish()
         return True
+
+    def _finish(self):
+        self._commit()
+
+
+class CalibrateTool(SegmentTool):
+    """Drag along a known distance, then type its real length."""
+
+    def __init__(self, view):
+        super().__init__(view, "line")
+
+    def press(self, pos, modifiers):
+        self._origin = pos
+        self._new("line", [pos, pos], style=CALIBRATION_STYLE)
+        return True
+
+    def _finish(self):
+        a, b = self.item.points()
+        self.cancel()
+        # Leave the mouse handler before opening a modal dialog.
+        QTimer.singleShot(0, lambda: self.view.request_calibration(QLineF(a, b).length()))
 
 
 class CurveTool(Tool):
     """Drag to set the end points, then move the mouse to bend and click to finish."""
 
-    def __init__(self, view, arrow):
+    def __init__(self, view, kind):
         super().__init__(view)
-        self.arrow = arrow
+        self.kind = kind
         self._bending = False
 
     def press(self, pos, modifiers):
         if self._bending:
             self._bend(pos)
             self._bending = False
-            self._commit("Flecha curva" if self.arrow else "Curva")
+            self._commit()
             return True
         self._p0 = self._p2 = pos
-        self._start(ShapeAnnotation(self._straight(), self.view.style, self.view.unit, arrow=self.arrow))
+        self._new(self.kind, [pos, pos])
         return True
 
     def move(self, pos, modifiers):
@@ -164,13 +186,13 @@ class CurveTool(Tool):
             self._bend(pos)
         else:
             self._p2 = snap_angle(self._p0, pos) if modifiers & Qt.ShiftModifier else pos
-            self.item.set_path(self._straight())
+            self.item.set_points([self._p0, self._p2])
         return True
 
     def release(self, pos, modifiers):
         if self.item is None or self._bending:
             return False
-        if self._too_small(QRectF(self._p0, self._p2).normalized()):
+        if self._too_small(self._p0, self._p2):
             self.cancel()
         else:
             self._bending = True
@@ -180,99 +202,135 @@ class CurveTool(Tool):
         self._bending = False
         super().cancel()
 
-    def _straight(self):
-        path = QPainterPath(self._p0)
-        path.lineTo(self._p2)
-        return path
-
     def _bend(self, through: QPointF):
         # Control point chosen so the curve passes through the mouse at t = 0.5.
         control = through * 2 - (self._p0 + self._p2) / 2
-        path = QPainterPath(self._p0)
-        path.quadTo(control, self._p2)
-        self.item.set_path(path)
+        self.item.set_points([self._p0, control, self._p2])
 
 
 class BoxTool(Tool):
-    """Rectangle / ellipse (and circular spotlight) by dragging; Shift keeps it square."""
+    """Rectangle / ellipse / circular spotlight by dragging; Shift keeps it square."""
 
-    def __init__(self, view, kind, spotlight=False):
+    def __init__(self, view, kind):
         super().__init__(view)
         self.kind = kind
-        self.spotlight = spotlight
-
-    def _path(self, rect):
-        path = QPainterPath()
-        if self.kind == "ellipse":
-            path.addEllipse(rect)
-        else:
-            path.addRect(rect)
-        return path
 
     def press(self, pos, modifiers):
         self._origin = pos
-        path = self._path(QRectF(pos, pos))
-        if self.spotlight:
-            item = SpotlightItem(path, self.view.style, self.view.unit)
-        else:
-            item = ShapeAnnotation(path, self.view.style, self.view.unit, closed=True)
-        self._start(item)
+        self._new(self.kind, [pos, pos])
         return True
 
     def move(self, pos, modifiers):
         if self.item is None:
             return False
-        self.item.set_path(self._path(drag_rect(self._origin, pos, modifiers & Qt.ShiftModifier)))
+        if modifiers & Qt.ShiftModifier:
+            pos = square_corner(self._origin, pos)
+        self.item.set_points([self._origin, pos])
         return True
 
     def release(self, pos, modifiers):
         if self.item is None:
             return False
-        if self._too_small(self.item.path().boundingRect()):
+        a, b = self.item.points()
+        if self._too_small(a, b):
             self.cancel()
-        elif self.spotlight:
-            self._commit("Foco")
         else:
-            self._commit("Elipse" if self.kind == "ellipse" else "Rectángulo")
+            # Store the normalized rectangle so saved coordinates are top-left / bottom-right.
+            rect = QRectF(a, b).normalized()
+            self.item.set_points([rect.topLeft(), rect.bottomRight()])
+            self._commit()
         return True
 
 
-class PolygonTool(Tool):
-    """Click to add vertices; double-click, Enter, right-click or clicking the first
-    vertex closes it. Backspace removes the last vertex, Escape cancels."""
+class ClickPointsTool(Tool):
+    """Shapes built by clicking vertices, with a live rubber-band point."""
 
-    def __init__(self, view, spotlight=False):
+    def __init__(self, view, kind):
         super().__init__(view)
-        self.spotlight = spotlight
+        self.kind = kind
         self._points = []
 
-    def _path(self, hover=None):
-        pts = self._points + ([hover] if hover is not None else [])
-        path = QPainterPath()
-        path.addPolygon(QPolygonF(pts))
-        return path
-
     def press(self, pos, modifiers):
-        if self._points and self._near_first(pos) and len(self._points) >= 3:
-            self.finish()
-            return True
         if self.item is None:
             self._points = [pos]
-            cls = SpotlightItem if self.spotlight else ShapeAnnotation
-            self._start(cls(self._path(pos), self.view.style, self.view.unit, closed=False))
+            self._new(self.kind, [pos, pos], closed=False)
         else:
             self._points.append(pos)
-            self.item.set_path(self._path(pos))
+            self._preview(pos)
+            if self._complete():
+                self.finish()
         return True
 
     def move(self, pos, modifiers):
         if self.item is None:
             return False
-        self.item.set_path(self._path(pos))
+        self._preview(pos)
         return True
 
     def release(self, pos, modifiers):
         return self.item is not None
+
+    def key_press(self, event):
+        if self.item is None:
+            return False
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.finish()
+            return True
+        if event.key() == Qt.Key_Backspace:
+            if len(self._points) > 1:
+                self._points.pop()
+                self.item.set_points(self._points)
+            else:
+                self.cancel()
+            return True
+        return super().key_press(event)
+
+    def cancel(self):
+        self._points = []
+        super().cancel()
+
+    def _preview(self, hover):
+        self.item.set_points(self._points + [hover])
+
+    def _complete(self) -> bool:
+        return False
+
+    def finish(self):
+        raise NotImplementedError
+
+
+class AngleTool(ClickPointsTool):
+    """Click one end, the vertex and the other end."""
+
+    def __init__(self, view):
+        super().__init__(view, "angle")
+
+    def _preview(self, hover):
+        pts = self._points + [hover]
+        # Until the vertex is placed, show just the first ray.
+        self.item.set_points(pts if len(pts) == 3 else pts[:2])
+
+    def _complete(self):
+        return len(self._points) == 3
+
+    def finish(self):
+        if len(self._points) != 3:
+            self.cancel()
+            return
+        self.item.set_points(self._points)
+        self._points = []
+        self._commit()
+
+
+class PolygonTool(ClickPointsTool):
+    """Click to add vertices; double-click, Enter, right-click or clicking the first
+    vertex closes it. Backspace removes the last vertex, Escape cancels."""
+
+    def press(self, pos, modifiers):
+        if self.item is not None and len(self._points) >= 3 and self._near_first(pos):
+            self.finish()
+            return True
+        return super().press(pos, modifiers)
 
     def double_click(self, pos, modifiers):
         if self.item is None:
@@ -286,25 +344,6 @@ class PolygonTool(Tool):
         self.finish()
         return True
 
-    def key_press(self, event):
-        if self.item is None:
-            return False
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            self.finish()
-            return True
-        if event.key() == Qt.Key_Backspace:
-            if len(self._points) > 1:
-                self._points.pop()
-                self.item.set_path(self._path())
-            else:
-                self.cancel()
-            return True
-        return super().key_press(event)
-
-    def cancel(self):
-        self._points = []
-        super().cancel()
-
     def _near_first(self, pos):
         return QLineF(self._points[0], pos).length() * self.view.zoom() <= CLOSE_DISTANCE
 
@@ -317,12 +356,9 @@ class PolygonTool(Tool):
         if len(pts) < 3:
             self.cancel()
             return
-        self._points = pts
-        path = self._path()
-        path.closeSubpath()
-        self.item.set_path(path, closed=True)
         self._points = []
-        self._commit("Foco poligonal" if self.spotlight else "Polígono")
+        self.item.set_points(pts, closed=True)
+        self._commit()
 
 
 class TextTool(Tool):
@@ -347,14 +383,18 @@ def make_tools(view) -> dict:
     return {
         "select": SelectTool(view),
         "pen": PenTool(view),
-        "line": LineTool(view, arrow=False),
-        "arrow": LineTool(view, arrow=True),
-        "curve": CurveTool(view, arrow=False),
-        "curve_arrow": CurveTool(view, arrow=True),
+        "line": SegmentTool(view, "line"),
+        "arrow": SegmentTool(view, "arrow"),
+        "curve": CurveTool(view, "curve"),
+        "curve_arrow": CurveTool(view, "curve_arrow"),
         "rect": BoxTool(view, "rect"),
         "ellipse": BoxTool(view, "ellipse"),
-        "polygon": PolygonTool(view),
-        "spotlight": BoxTool(view, "ellipse", spotlight=True),
-        "spotlight_polygon": PolygonTool(view, spotlight=True),
+        "polygon": PolygonTool(view, "polygon"),
+        "spotlight": BoxTool(view, "spotlight"),
+        "spotlight_polygon": PolygonTool(view, "spotlight_polygon"),
         "text": TextTool(view),
+        "calibrate": CalibrateTool(view),
+        "distance": SegmentTool(view, "distance"),
+        "angle": AngleTool(view),
+        "area": PolygonTool(view, "area"),
     }

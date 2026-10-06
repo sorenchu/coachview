@@ -1,0 +1,226 @@
+"""Tagging logic: creates events from dashboard buttons, edits their qualifiers
+and keeps the list of drawings attached to each one.
+
+Every change goes through the shared QUndoStack, so Ctrl+Z also undoes tags.
+"""
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QUndoCommand
+
+from ..models.dashboard import EVENT_DURATION, DashboardElement
+from ..models.event import (
+    DEFAULT_POINT_AFTER_MS,
+    DEFAULT_POINT_BEFORE_MS,
+    DURATION,
+    POINT,
+    Event,
+)
+
+
+class _EventCommand(QUndoCommand):
+    frame = None  # not tied to a video frame (see VideoOverlayView._history_step)
+
+
+class AddEventsCommand(_EventCommand):
+    def __init__(self, manager, events, text):
+        super().__init__(text)
+        self.manager = manager
+        self.events = [e.copy() for e in events]
+
+    def redo(self):
+        self.manager._insert(self.events)
+
+    def undo(self):
+        self.manager._remove([e.id for e in self.events])
+
+
+class RemoveEventsCommand(_EventCommand):
+    def __init__(self, manager, events, text="Eliminar evento"):
+        super().__init__(text)
+        self.manager = manager
+        self.events = [e.copy() for e in events]
+
+    def redo(self):
+        self.manager._remove([e.id for e in self.events])
+
+    def undo(self):
+        self.manager._insert(self.events)
+
+
+class UpdateEventCommand(_EventCommand):
+    def __init__(self, manager, old: Event, new: Event, text):
+        super().__init__(text)
+        self.manager = manager
+        self.old = old.copy()
+        self.new = new.copy()
+
+    def redo(self):
+        self.manager._replace(self.new)
+
+    def undo(self):
+        self.manager._replace(self.old)
+
+
+class EventManager(QObject):
+    eventsChanged = Signal()
+    eventTagged = Signal(str)       # id of an event created by the user
+    eventUpdated = Signal(str)
+
+    def __init__(self, undo_stack, parent=None):
+        super().__init__(parent)
+        self.undo_stack = undo_stack
+        self._events: dict[str, Event] = {}
+        self.point_before_ms = DEFAULT_POINT_BEFORE_MS
+        self.point_after_ms = DEFAULT_POINT_AFTER_MS
+        self.video_duration_ms = 0
+        self._annotation_times: list[tuple[str, int]] = []
+
+    # --- queries ------------------------------------------------------------
+
+    def events(self) -> list[Event]:
+        """All events in chronological order."""
+        return sorted(self._events.values(), key=lambda e: (e.start_ms, e.timestamp_ms, e.category))
+
+    def event(self, event_id) -> Event | None:
+        return self._events.get(event_id)
+
+    def __len__(self):
+        return len(self._events)
+
+    def clip_range(self, event: Event) -> tuple[int, int]:
+        return event.clip_range(self.point_before_ms, self.point_after_ms, self.video_duration_ms or None)
+
+    def categories(self) -> list[str]:
+        seen = []
+        for e in self.events():
+            if e.category not in seen:
+                seen.append(e.category)
+        return seen
+
+    def filter(self, category=None, qualifier=None) -> list[Event]:
+        """Events matching a category and/or a (descriptor name, value) pair."""
+        result = []
+        for e in self.events():
+            if category is not None and e.category != category:
+                continue
+            if qualifier is not None and e.qualifiers.get(qualifier[0]) != qualifier[1]:
+                continue
+            result.append(e)
+        return result
+
+    # --- user actions (undoable) --------------------------------------------
+
+    def tag(self, element: DashboardElement, position_ms: int) -> Event:
+        """Create an event for a dashboard button pressed at `position_ms`."""
+        position_ms = max(0, int(position_ms))
+        if element.type == EVENT_DURATION:
+            start = max(0, position_ms - element.lead_ms)
+            end = position_ms + element.lag_ms
+            if self.video_duration_ms:
+                end = min(end, self.video_duration_ms)
+            kind = DURATION
+        else:
+            start = end = position_ms
+            kind = POINT
+        event = Event(category_id=element.id, category=element.label, kind=kind,
+                      timestamp_ms=position_ms, start_ms=start, end_ms=end, color=element.color)
+        event.drawings = self._drawings_for(event)
+        self.undo_stack.push(AddEventsCommand(self, [event], f"Etiquetar «{element.label}»"))
+        self.eventTagged.emit(event.id)
+        return event
+
+    def remove(self, event_ids):
+        events = [self._events[i] for i in event_ids if i in self._events]
+        if events:
+            text = "Eliminar evento" if len(events) == 1 else f"Eliminar {len(events)} eventos"
+            self.undo_stack.push(RemoveEventsCommand(self, events, text))
+
+    def set_qualifier(self, event_id, name: str, value: str | None):
+        """Set (or clear, with None) a descriptor value on an event."""
+        old = self._events.get(event_id)
+        if old is None or old.qualifiers.get(name) == value:
+            return
+        new = old.copy()
+        if value is None:
+            new.qualifiers.pop(name, None)
+        else:
+            new.qualifiers[name] = value
+        self.undo_stack.push(UpdateEventCommand(self, old, new, f"{name}: {value or '—'}"))
+
+    def set_location(self, event_id, location):
+        old = self._events.get(event_id)
+        if old is None:
+            return
+        new = old.copy()
+        new.location = tuple(location) if location else None
+        self.undo_stack.push(UpdateEventCommand(self, old, new, "Posición en el campo"))
+
+    def set_times(self, event_id, start_ms: int, end_ms: int):
+        old = self._events.get(event_id)
+        if old is None:
+            return
+        new = old.copy()
+        new.start_ms, new.end_ms = min(start_ms, end_ms), max(start_ms, end_ms)
+        if new.kind == POINT:
+            new.timestamp_ms = new.start_ms
+            new.end_ms = new.start_ms
+        new.drawings = self._drawings_for(new)
+        self.undo_stack.push(UpdateEventCommand(self, old, new, "Ajustar tiempos"))
+
+    # --- loading ------------------------------------------------------------
+
+    def replace_all(self, events):
+        """Load a set of events (e.g. from a file); not undoable."""
+        self._events = {e.id: e for e in events}
+        self._refresh_drawings()
+        self.eventsChanged.emit()
+
+    def clear(self):
+        self.replace_all([])
+
+    # --- drawings -----------------------------------------------------------
+
+    def set_annotation_times(self, annotation_times):
+        """`annotation_times`: list of (annotation id, timestamp_ms)."""
+        self._annotation_times = list(annotation_times)
+        if self._refresh_drawings():
+            self.eventsChanged.emit()
+
+    def set_point_margins(self, before_ms: int, after_ms: int):
+        self.point_before_ms, self.point_after_ms = before_ms, after_ms
+        if self._refresh_drawings():
+            self.eventsChanged.emit()
+
+    def _drawings_for(self, event: Event) -> list[str]:
+        start, end = self.clip_range(event)
+        return [uid for uid, ms in self._annotation_times if start <= ms <= end]
+
+    def _refresh_drawings(self) -> bool:
+        changed = False
+        for e in self._events.values():
+            drawings = self._drawings_for(e)
+            if drawings != e.drawings:
+                e.drawings = drawings
+                changed = True
+        return changed
+
+    # --- primitives used by the undo commands -------------------------------
+
+    def _insert(self, events):
+        for e in events:
+            copy = e.copy()
+            copy.drawings = self._drawings_for(copy)
+            self._events[copy.id] = copy
+        self.eventsChanged.emit()
+
+    def _remove(self, ids):
+        for i in ids:
+            self._events.pop(i, None)
+        self.eventsChanged.emit()
+
+    def _replace(self, event):
+        copy = event.copy()
+        copy.drawings = self._drawings_for(copy)
+        self._events[copy.id] = copy
+        self.eventsChanged.emit()
+        self.eventUpdated.emit(copy.id)

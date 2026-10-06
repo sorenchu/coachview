@@ -2,11 +2,12 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import QColorDialog, QLabel, QSpinBox, QToolBar, QToolButton
 
-from .annotations import Style
+from ..core.annotations import Style
 
-# (tool id, label, tooltip, shortcut)
+# (tool id, label, tooltip, shortcut); None separates groups
 TOOLS = [
     ("select", "↖  Seleccionar", "Seleccionar, mover, escalar, rotar y eliminar", "V"),
+    None,
     ("pen", "✎  Lápiz", "Lápiz a mano alzada", "P"),
     ("line", "╱  Línea", "Línea recta (Mayús: ángulos de 15°)", "L"),
     ("arrow", "➝  Flecha", "Flecha recta (Mayús: ángulos de 15°)", "A"),
@@ -15,10 +16,23 @@ TOOLS = [
     ("rect", "▭  Rectángulo", "Rectángulo (Mayús: cuadrado)", "R"),
     ("ellipse", "◯  Elipse", "Elipse (Mayús: círculo)", "E"),
     ("polygon", "⬠  Polígono", "Polígono: clic por vértice; doble clic, Intro o clic derecho para cerrar", "G"),
+    None,
     ("spotlight", "◉  Foco", "Foco circular: oscurece todo menos el círculo", "F"),
     ("spotlight_polygon", "⬢  Foco libre", "Foco poligonal: oscurece todo menos el polígono", "H"),
     ("text", "T  Texto", "Etiqueta de texto (doble clic para editar)", "T"),
+    None,
+    ("calibrate", "⇹  Calibrar", "Calibrar escala: traza una línea sobre una distancia conocida e indica los metros", "K"),
+    ("distance", "↔  Distancia", "Medir distancia (Mayús: ángulos de 15°)", "D"),
+    ("angle", "∠  Ángulo", "Medir ángulo: clic en un extremo, en el vértice y en el otro extremo", "N"),
+    ("area", "▨  Área", "Área / cobertura: polígono sombreado con su superficie", "M"),
 ]
+
+def reserved_keys() -> set[str]:
+    """Keys the application already uses; dashboard hotkeys must avoid them."""
+    keys = {f"Shift+{t[3]}" for t in TOOLS if t}
+    keys |= {"Space", "Left", "Right", "Del", "Backspace", "Esc", "Return", "Enter", "Tab"}
+    return keys
+
 
 SWATCHES = ["#ff3b30", "#ffcc00", "#34c759", "#0a84ff", "#ffffff", "#000000"]
 
@@ -38,11 +52,15 @@ class ToolsToolBar(QToolBar):
         self.group = QActionGroup(self)
         self.group.setExclusive(True)
         self.actions_by_tool = {}
-        for tool, label, tip, key in TOOLS:
+        for entry in TOOLS:
+            if entry is None:
+                self.addSeparator()
+                continue
+            tool, label, tip, key = entry
             action = QAction(label, self)
             action.setCheckable(True)
-            action.setShortcut(QKeySequence(key))
-            action.setToolTip(f"{tip} ({key})")
+            action.setShortcut(QKeySequence(f"Shift+{key}"))
+            action.setToolTip(f"{tip} (Mayús+{key})")
             action.setData(tool)
             self.group.addAction(action)
             self.addAction(action)

@@ -10,18 +10,19 @@ from dataclasses import replace
 from PySide6.QtCore import QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QUndoStack
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
-from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QInputDialog
 
-from .annotations import Annotation, DimLayer, Style, TextAnnotation
+from .annotations import Annotation, Calibration, DimLayer, MeasurementAnnotation, Style, TextAnnotation
 from .commands import (
     AddItemsCommand,
+    CalibrationCommand,
     MoveCommand,
     RemoveItemsCommand,
     StyleCommand,
     TextEditCommand,
 )
 from .selection import SelectionFrame
-from .tools import make_tools
+from .drawing_tools import make_tools
 
 VIDEO_Z = 0
 REFERENCE_HEIGHT = 720  # style sizes are expressed for a 720p frame
@@ -33,8 +34,9 @@ class VideoOverlayView(QGraphicsView):
     frameRequested = Signal(int)
     selectionStyleChanged = Signal(object)
     annotationsChanged = Signal()
+    calibrationChanged = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, undo_stack=None):
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
@@ -56,10 +58,12 @@ class VideoOverlayView(QGraphicsView):
         self.selection_frame = SelectionFrame(self)
         self._scene.addItem(self.selection_frame)
 
-        self.undo_stack = QUndoStack(self)
+        self.undo_stack = undo_stack if undo_stack is not None else QUndoStack(self)
         self.undo_stack.indexChanged.connect(self._on_history_changed)
         self.style = Style()
         self.unit = 1.0
+        self.calibration = Calibration()
+        self.video_size = QSizeF()
 
         # frame index -> annotation items drawn on that frame
         self._annotations: dict[int, list] = {}
@@ -85,6 +89,7 @@ class VideoOverlayView(QGraphicsView):
             self._set_video_size(size)
 
     def _set_video_size(self, size: QSizeF):
+        self.video_size = QSizeF(size)
         self.video_item.setSize(size)
         rect = QRectF(0, 0, size.width(), size.height())
         self._scene.setSceneRect(rect)
@@ -145,6 +150,38 @@ class VideoOverlayView(QGraphicsView):
         if items and news != olds:
             self.undo_stack.push(StyleCommand(items, olds, news))
 
+    # --- calibration --------------------------------------------------------
+
+    def request_calibration(self, pixels: float):
+        """Ask for the real length of a calibration line `pixels` long."""
+        meters = self.ask_real_length(pixels)
+        if meters:
+            self.set_calibration(meters / pixels)
+
+    def ask_real_length(self, pixels: float):
+        current = self.calibration.meters_per_pixel
+        default = pixels * current if current else 1.0
+        meters, ok = QInputDialog.getDouble(
+            self, "Calibrar escala",
+            f"La línea mide {pixels:.1f} px.\nDistancia real en metros:",
+            default, 0.01, 100000.0, 2)
+        return meters if ok else None
+
+    def set_calibration(self, meters_per_pixel):
+        """Undoable change of the scale (None removes it)."""
+        old = self.calibration.meters_per_pixel
+        if old != meters_per_pixel:
+            self.undo_stack.push(CalibrationCommand(self, old, meters_per_pixel))
+
+    def apply_calibration(self, meters_per_pixel):
+        self.calibration.meters_per_pixel = meters_per_pixel
+        for items in self._annotations.values():
+            for item in items:
+                if isinstance(item, MeasurementAnnotation):
+                    item.refresh()
+        self.selection_frame.sync()
+        self.calibrationChanged.emit()
+
     # --- frames and visibility ----------------------------------------------
 
     def set_current_frame(self, frame: int):
@@ -176,6 +213,9 @@ class VideoOverlayView(QGraphicsView):
 
     def annotated_frames(self) -> list[int]:
         return sorted(f for f, items in self._annotations.items() if items)
+
+    def all_annotations(self) -> list:
+        return [item for frame in sorted(self._annotations) for item in self._annotations[frame]]
 
     def annotations(self, frame=None) -> list:
         frame = self._current_frame if frame is None else frame
@@ -236,6 +276,16 @@ class VideoOverlayView(QGraphicsView):
                     self._scene.removeItem(item)
         self._annotations.clear()
         self.undo_stack.clear()
+        self.apply_calibration(None)
+        self.annotationsChanged.emit()
+
+    def replace_annotations(self, items_with_frames, meters_per_pixel):
+        """Load a whole set of annotations (e.g. from a file); not undoable."""
+        self.clear_all()
+        self.apply_calibration(meters_per_pixel)
+        for item, frame in items_with_frames:
+            self.attach(item, frame)
+        self.undo_stack.setClean()
         self.annotationsChanged.emit()
 
     def undo(self):

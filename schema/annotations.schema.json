@@ -1,0 +1,382 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "coachview-analysis-v2",
+  "title": "CoachView — archivo de análisis (dibujos y eventos)",
+  "description": "Análisis de un vídeo: anotaciones dibujadas vinculadas a su marca de tiempo, eventos etiquetados con el tablero, el propio tablero y ajustes. Coordenadas de dibujo en píxeles del vídeo original, con el origen en la esquina superior izquierda. La versión 1 solo contenía anotaciones.",
+  "type": "object",
+  "required": [
+    "format",
+    "version",
+    "video",
+    "annotations"
+  ],
+  "properties": {
+    "format": {
+      "const": "coachview-annotations"
+    },
+    "version": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "created": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "video": {
+      "type": "object",
+      "required": [
+        "width",
+        "height",
+        "fps"
+      ],
+      "properties": {
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Nombre del archivo de vídeo (solo informativo)."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "fps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "calibration": {
+      "description": "Escala real del vídeo; null si no está calibrado (las medidas se expresan entonces en píxeles).",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "meters_per_pixel"
+          ],
+          "properties": {
+            "meters_per_pixel": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "annotations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/annotation"
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/event"
+      }
+    },
+    "dashboard": {
+      "description": "Tablero usado para etiquetar (mismo formato que schema/dashboard.schema.json), o null.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "settings": {
+      "type": "object",
+      "properties": {
+        "point_before_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Margen previo de los clips de eventos puntuales."
+        },
+        "point_after_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Margen posterior de los clips de eventos puntuales."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "point": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "style": {
+      "type": "object",
+      "properties": {
+        "color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "width": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Grosor de línea, referido a un vídeo de 720 px de alto."
+        },
+        "dashed": {
+          "type": "boolean"
+        },
+        "filled": {
+          "type": "boolean"
+        },
+        "font_size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Tamaño de texto en px, referido a un vídeo de 720 px de alto."
+        }
+      }
+    },
+    "transform": {
+      "description": "Transformación aplicada a `points`: punto_escena = position + origin + R(rotation)·scale·(punto − origin).",
+      "type": "object",
+      "properties": {
+        "position": {
+          "$ref": "#/$defs/point"
+        },
+        "origin": {
+          "$ref": "#/$defs/point"
+        },
+        "rotation": {
+          "type": "number",
+          "description": "Grados, sentido horario."
+        },
+        "scale": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "annotation": {
+      "type": "object",
+      "required": [
+        "timestamp_ms",
+        "type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "timestamp_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Marca de tiempo del fotograma anotado. Es la referencia al importar."
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Índice de fotograma (informativo; se recalcula desde timestamp_ms)."
+        },
+        "type": {
+          "enum": [
+            "freehand",
+            "line",
+            "arrow",
+            "curve",
+            "curve_arrow",
+            "rect",
+            "ellipse",
+            "polygon",
+            "spotlight",
+            "spotlight_polygon",
+            "text",
+            "distance",
+            "angle",
+            "area"
+          ]
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point"
+          },
+          "description": "Puntos de control antes de `transform`. freehand/line/arrow/polygon/spotlight_polygon/area: vértices en orden; curve/curve_arrow: [inicio, control cuadrático, fin]; rect/ellipse/spotlight: [esquina superior izquierda, esquina inferior derecha]; distance: [extremo A, extremo B]; angle: [extremo A, vértice, extremo C]; text: vacío (el texto se sitúa en transform.position)."
+        },
+        "transform": {
+          "$ref": "#/$defs/transform"
+        },
+        "scene_points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point"
+          },
+          "description": "Los mismos puntos ya transformados, en coordenadas del fotograma. Solo informativo: se ignora al importar."
+        },
+        "style": {
+          "$ref": "#/$defs/style"
+        },
+        "attributes": {
+          "type": "object",
+          "description": "Atributos según el tipo.",
+          "properties": {
+            "closed": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string",
+              "description": "Contenido de las etiquetas de texto."
+            },
+            "value": {
+              "type": "number",
+              "description": "Medida calculada al exportar (distance, angle, area). Solo informativo."
+            },
+            "unit": {
+              "enum": [
+                "m",
+                "px",
+                "m²",
+                "px²",
+                "°"
+              ]
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "text"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "attributes"
+            ],
+            "properties": {
+              "attributes": {
+                "required": [
+                  "text"
+                ]
+              }
+            }
+          },
+          "else": {
+            "required": [
+              "points"
+            ],
+            "properties": {
+              "points": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "id",
+        "category",
+        "kind",
+        "timestamp_ms",
+        "start_ms",
+        "end_ms"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "category_id": {
+          "type": "string",
+          "description": "id del botón del tablero que lo creó."
+        },
+        "category": {
+          "type": "string",
+          "description": "Nombre del botón en el momento de etiquetar."
+        },
+        "kind": {
+          "enum": [
+            "point",
+            "duration"
+          ]
+        },
+        "timestamp_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Instante en que se pulsó el botón."
+        },
+        "start_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Inicio: timestamp − lead time en eventos con duración; igual a timestamp_ms en eventos puntuales."
+        },
+        "end_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Fin: timestamp + lag time en eventos con duración."
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "qualifiers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Descriptor → opción elegida, p. ej. {\"Resultado\": \"Éxito\"}."
+        },
+        "location": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ],
+          "description": "Posición normalizada en el campo: x a lo largo (0 = izquierda), y hacia abajo (0 = arriba)."
+        },
+        "drawings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "ids de las anotaciones cuya marca de tiempo cae dentro del clip del evento."
+        }
+      }
+    }
+  }
+}

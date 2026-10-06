@@ -1,0 +1,738 @@
+"""Drag-and-drop designer for tagging dashboards."""
+
+from pathlib import Path
+
+from PySide6.QtCore import QByteArray, QMimeData, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QColorDialog,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGraphicsItem,
+    QGraphicsObject,
+    QGraphicsScene,
+    QGraphicsView,
+    QHBoxLayout,
+    QHeaderView,
+    QKeySequenceEdit,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..models.dashboard import (
+    DESCRIPTOR,
+    ELEMENT_TYPES,
+    EVENT_DURATION,
+    LABEL,
+    PITCH,
+    TYPE_NAMES,
+    Dashboard,
+    DashboardError,
+    DescriptorOption,
+    new_element,
+)
+from .dashboard_panel import duration_caption, text_color_for
+from .pitch import paint_pitch, pitch_rect
+
+MIME_TYPE = "application/x-coachview-element"
+TEMPLATE_FILTER = "Plantillas de tablero (*.json);;Todos los archivos (*)"
+CANVAS_SIZE = QRectF(0, 0, 1200, 1000)
+SELECTION = QColor("#0a84ff")
+
+
+def normalize_key(text: str) -> str:
+    seq = QKeySequence(text.strip())
+    return seq.toString(QKeySequence.PortableText) if not seq.isEmpty() else ""
+
+
+def snap(value: float, grid: int) -> int:
+    return int(round(value / grid) * grid)
+
+
+# --- canvas -----------------------------------------------------------------
+
+class GridScene(QGraphicsScene):
+    def __init__(self, editor):
+        super().__init__(CANVAS_SIZE)
+        self.editor = editor
+
+    def drawBackground(self, painter, rect):
+        painter.fillRect(rect, QColor("#fafafa"))
+        grid = self.editor.dashboard.grid
+        painter.setPen(QPen(QColor("#e3e3e3"), 0))
+        left = int(rect.left()) - int(rect.left()) % grid
+        top = int(rect.top()) - int(rect.top()) % grid
+        x = left
+        while x < rect.right():
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+            x += grid
+        y = top
+        while y < rect.bottom():
+            painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
+            y += grid
+
+
+class ResizeHandle(QGraphicsItem):
+    SIZE = 10
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.setCursor(Qt.SizeFDiagCursor)
+        self.setZValue(1)
+
+    def boundingRect(self):
+        return QRectF(0, 0, self.SIZE, self.SIZE)
+
+    def paint(self, painter, option, widget=None):
+        if self.owner.isSelected():
+            painter.setPen(QPen(SELECTION, 1))
+            painter.setBrush(Qt.white)
+            painter.drawRect(self.boundingRect())
+
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        grid = self.owner.editor.dashboard.grid
+        local = event.scenePos() - self.owner.scenePos()
+        self.owner.resize_to(max(2 * grid, snap(local.x(), grid)), max(grid, snap(local.y(), grid)))
+
+    def mouseReleaseEvent(self, event):
+        self.owner.editor.mark_dirty()
+
+
+class ElementItem(QGraphicsObject):
+    """Preview of a dashboard element; moves and resizes on the grid."""
+
+    def __init__(self, element, editor):
+        super().__init__()
+        self.element = element
+        self.editor = editor
+        self.setFlags(QGraphicsItem.ItemIsMovable | QGraphicsItem.ItemIsSelectable
+                      | QGraphicsItem.ItemSendsGeometryChanges)
+        self.setPos(element.x, element.y)
+        self.handle = ResizeHandle(self)
+        self._place_handle()
+
+    def boundingRect(self):
+        return QRectF(0, 0, self.element.w, self.element.h)
+
+    def resize_to(self, w, h):
+        if (w, h) == (self.element.w, self.element.h):
+            return
+        self.prepareGeometryChange()
+        self.element.w, self.element.h = int(w), int(h)
+        self._place_handle()
+        self.editor.element_geometry_changed(self)
+
+    def _place_handle(self):
+        s = ResizeHandle.SIZE
+        self.handle.setPos(self.element.w - s, self.element.h - s)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.ItemPositionChange:
+            grid = self.editor.dashboard.grid
+            return QPointF(max(0, snap(value.x(), grid)), max(0, snap(value.y(), grid)))
+        if change == QGraphicsItem.ItemPositionHasChanged:
+            self.element.x, self.element.y = int(self.pos().x()), int(self.pos().y())
+            self.editor.element_geometry_changed(self)
+        return super().itemChange(change, value)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.editor.mark_dirty()
+
+    def paint(self, painter, option, widget=None):
+        e = self.element
+        rect = self.boundingRect().adjusted(1, 1, -1, -1)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(e.color)
+        if e.is_event:
+            painter.setPen(QPen(color.darker(130), 1))
+            painter.setBrush(color)
+            painter.drawRoundedRect(rect, 6, 6)
+            painter.setPen(QColor(text_color_for(color)))
+            font = QFont()
+            font.setBold(True)
+            painter.setFont(font)
+            text = e.label + (f"\n{duration_caption(e)}" if e.type == EVENT_DURATION else "")
+            painter.drawText(rect, Qt.AlignCenter | Qt.TextWordWrap, text)
+            if e.hotkey:
+                self._badge(painter, rect, e.hotkey)
+        elif e.type == DESCRIPTOR:
+            self._paint_descriptor(painter, rect, color)
+        elif e.type == PITCH:
+            paint_pitch(painter, pitch_rect(rect, e.length_m, e.width_m, 2), e.length_m, e.width_m, color)
+        else:
+            painter.setPen(color)
+            font = QFont()
+            font.setBold(True)
+            font.setPointSize(11)
+            painter.setFont(font)
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignBottom, e.label)
+            painter.setPen(QPen(color, 2))
+            painter.drawLine(rect.bottomLeft(), rect.bottomRight())
+        if self.isSelected():
+            painter.setPen(QPen(SELECTION, 2, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.boundingRect().adjusted(1, 1, -1, -1))
+
+    def _badge(self, painter, rect, text):
+        font = QFont()
+        font.setPointSize(8)
+        font.setBold(True)
+        painter.setFont(font)
+        w = painter.fontMetrics().horizontalAdvance(text) + 8
+        badge = QRectF(rect.right() - w - 3, rect.top() + 3, w, 15)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 120))
+        painter.drawRoundedRect(badge, 3, 3)
+        painter.setPen(Qt.white)
+        painter.drawText(badge, Qt.AlignCenter, text)
+
+    def _paint_descriptor(self, painter, rect, color):
+        e = self.element
+        painter.setPen(QPen(QColor("#c8c8c8"), 1))
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawRoundedRect(rect, 4, 4)
+        font = QFont()
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(color)
+        title = QRectF(rect.left() + 6, rect.top() + 2, rect.width() - 12, 18)
+        painter.drawText(title, Qt.AlignLeft | Qt.AlignVCenter, e.label)
+        body = QRectF(rect.left() + 4, rect.top() + 22, rect.width() - 8, rect.height() - 26)
+        if e.display == "dropdown":
+            box = QRectF(body.left(), body.top(), body.width(), min(24, body.height()))
+            painter.setPen(QPen(QColor("#9a9a9a"), 1))
+            painter.setBrush(QColor("#f4f4f4"))
+            painter.drawRoundedRect(box, 3, 3)
+            painter.setPen(QColor("#444"))
+            painter.drawText(box.adjusted(6, 0, -6, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                             "▾  " + " / ".join(o.label for o in e.options[:3]) + ("…" if len(e.options) > 3 else ""))
+            return
+        if not e.options:
+            return
+        columns = max(1, e.w // 90)
+        rows = (len(e.options) + columns - 1) // columns
+        cw = body.width() / columns
+        ch = body.height() / rows
+        font.setPointSize(8)
+        painter.setFont(font)
+        for i, option in enumerate(e.options):
+            cell = QRectF(body.left() + (i % columns) * cw, body.top() + (i // columns) * ch, cw, ch).adjusted(2, 2, -2, -2)
+            painter.setPen(QPen(color.darker(130), 1))
+            painter.setBrush(color)
+            painter.drawRoundedRect(cell, 4, 4)
+            painter.setPen(QColor(text_color_for(color)))
+            text = option.label + (f" [{option.hotkey}]" if option.hotkey else "")
+            painter.drawText(cell, Qt.AlignCenter | Qt.TextWordWrap, text)
+
+
+class EditorView(QGraphicsView):
+    def __init__(self, editor, scene):
+        super().__init__(scene)
+        self.editor = editor
+        self.setAcceptDrops(True)
+        self.setDragMode(QGraphicsView.RubberBandDrag)
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasFormat(MIME_TYPE):
+            return super().dropEvent(event)
+        type_ = bytes(event.mimeData().data(MIME_TYPE)).decode()
+        pos = self.mapToScene(event.position().toPoint())
+        self.editor.add_element(type_, pos)
+        event.acceptProposedAction()
+
+
+class Palette(QListWidget):
+    """Element types; drag one onto the canvas (or double-click to add it)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragOnly)
+        self.setIconSize(QSize(22, 22))
+        for type_ in ELEMENT_TYPES:
+            sample = new_element(type_, 0, 0, 20)
+            pixmap = QPixmap(22, 22)
+            pixmap.fill(QColor(sample.color))
+            item = QListWidgetItem(QIcon(pixmap), TYPE_NAMES[type_])
+            item.setData(Qt.UserRole, type_)
+            self.addItem(item)
+
+    def mimeData(self, items):
+        data = QMimeData()
+        if items:
+            data.setData(MIME_TYPE, QByteArray(items[0].data(Qt.UserRole).encode()))
+        return data
+
+    def mimeTypes(self):
+        return [MIME_TYPE]
+
+
+# --- properties -------------------------------------------------------------
+
+class HotkeyEdit(QWidget):
+    changed = Signal(str)
+
+    def __init__(self, key="", parent=None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.edit = QKeySequenceEdit(QKeySequence(key))
+        self.edit.setMaximumSequenceLength(1)
+        self.edit.editingFinished.connect(self._emit)
+        clear = QPushButton("Quitar")
+        clear.clicked.connect(self._clear)
+        layout.addWidget(self.edit, 1)
+        layout.addWidget(clear)
+
+    def _clear(self):
+        self.edit.clear()
+        self.changed.emit("")
+
+    def _emit(self):
+        self.changed.emit(self.edit.keySequence().toString(QKeySequence.PortableText))
+
+
+class PropertiesPanel(QWidget):
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.element = None
+        self.layout_ = QVBoxLayout(self)
+        self.title = QLabel()
+        self.layout_.addWidget(self.title)
+        self.form_host = QWidget()
+        self.layout_.addWidget(self.form_host, 1)
+        self.set_element(None)
+
+    def set_element(self, element):
+        self.element = element
+        self.form_host.deleteLater()
+        self.form_host = QWidget()
+        self.layout_.addWidget(self.form_host, 1)
+        self.form_host.show()
+        form = QFormLayout(self.form_host)
+        if element is None:
+            self.title.setText("<b>Propiedades</b><br><i>Selecciona un elemento del tablero.</i>")
+            return
+        self.title.setText(f"<b>{TYPE_NAMES[element.type]}</b>")
+
+        name = QLineEdit(element.label)
+        name.textEdited.connect(lambda t: self._set("label", t))
+        form.addRow("Nombre:", name)
+
+        self.color_button = QPushButton()
+        self._show_color()
+        self.color_button.clicked.connect(self._pick_color)
+        form.addRow("Color:", self.color_button)
+
+        if element.is_event:
+            hotkey = HotkeyEdit(element.hotkey)
+            hotkey.changed.connect(lambda k: self._set("hotkey", k))
+            form.addRow("Tecla:", hotkey)
+        if element.type == EVENT_DURATION:
+            for attr, label in (("lead_ms", "Tiempo previo (s):"), ("lag_ms", "Tiempo posterior (s):")):
+                spin = QDoubleSpinBox()
+                spin.setRange(0, 600)
+                spin.setSingleStep(0.5)
+                spin.setDecimals(1)
+                spin.setValue(getattr(element, attr) / 1000)
+                spin.valueChanged.connect(lambda v, a=attr: self._set(a, round(v * 1000)))
+                form.addRow(label, spin)
+        if element.type == DESCRIPTOR:
+            display = QComboBox()
+            display.addItem("Botones", "buttons")
+            display.addItem("Desplegable", "dropdown")
+            display.setCurrentIndex(0 if element.display == "buttons" else 1)
+            display.currentIndexChanged.connect(lambda i: self._set("display", display.itemData(i)))
+            form.addRow("Mostrar como:", display)
+            form.addRow(self._options_editor(element))
+        if element.type == PITCH:
+            for attr, label in (("length_m", "Largo (m):"), ("width_m", "Ancho (m):")):
+                spin = QDoubleSpinBox()
+                spin.setRange(10, 200)
+                spin.setValue(getattr(element, attr))
+                spin.valueChanged.connect(lambda v, a=attr: self._set(a, v))
+                form.addRow(label, spin)
+        if element.type == LABEL:
+            form.addRow(QLabel("<i>Texto de sección, sin función de etiquetado.</i>"))
+
+    def _set(self, attr, value):
+        setattr(self.element, attr, value)
+        self.changed.emit()
+
+    def _show_color(self):
+        pixmap = QPixmap(40, 16)
+        pixmap.fill(QColor(self.element.color))
+        self.color_button.setIcon(QIcon(pixmap))
+        self.color_button.setText(self.element.color)
+
+    def _pick_color(self):
+        color = QColorDialog.getColor(QColor(self.element.color), self, "Color del elemento")
+        if color.isValid():
+            self.element.color = color.name()
+            self._show_color()
+            self.changed.emit()
+
+    def _options_editor(self, element):
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel("Opciones (doble clic para editar; la tecla es opcional):"))
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(["Opción", "Tecla"])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        table.verticalHeader().setVisible(False)
+        layout.addWidget(table)
+
+        def fill():
+            table.blockSignals(True)
+            table.setRowCount(len(element.options))
+            for row, option in enumerate(element.options):
+                table.setItem(row, 0, QTableWidgetItem(option.label))
+                table.setItem(row, 1, QTableWidgetItem(option.hotkey))
+            table.blockSignals(False)
+
+        def read():
+            options = []
+            for row in range(table.rowCount()):
+                label = (table.item(row, 0).text() if table.item(row, 0) else "").strip()
+                key = normalize_key(table.item(row, 1).text() if table.item(row, 1) else "")
+                if label:
+                    options.append(DescriptorOption(label, key))
+            element.options = options
+            fill()
+            self.changed.emit()
+
+        def add():
+            element.options.append(DescriptorOption(f"Opción {len(element.options) + 1}"))
+            fill()
+            self.changed.emit()
+
+        def remove():
+            row = table.currentRow()
+            if 0 <= row < len(element.options):
+                del element.options[row]
+                fill()
+                self.changed.emit()
+
+        def move(delta):
+            row = table.currentRow()
+            target = row + delta
+            if 0 <= row < len(element.options) and 0 <= target < len(element.options):
+                opts = element.options
+                opts[row], opts[target] = opts[target], opts[row]
+                fill()
+                table.setCurrentCell(target, 0)
+                self.changed.emit()
+
+        fill()
+        table.itemChanged.connect(lambda _item: read())
+        buttons = QHBoxLayout()
+        for text, slot in (("Añadir", add), ("Quitar", remove), ("↑", lambda: move(-1)), ("↓", lambda: move(1))):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            buttons.addWidget(b)
+        layout.addLayout(buttons)
+        return box
+
+
+# --- window -----------------------------------------------------------------
+
+class DashboardEditor(QMainWindow):
+    """Edits a copy of a dashboard; `applied` hands the result to the analysis view."""
+
+    applied = Signal(object, object)  # Dashboard, template path or None
+
+    def __init__(self, dashboard: Dashboard, path=None, reserved_keys=(), parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Editor de tableros")
+        self.resize(1250, 800)
+        self.reserved_keys = set(reserved_keys)
+        self.dashboard = dashboard.copy()
+        self.path = Path(path) if path else None
+        self.dirty = False
+        self.items = {}
+
+        self.scene = GridScene(self)
+        self.view = EditorView(self, self.scene)
+        self.scene.selectionChanged.connect(self._on_selection)
+
+        self.palette = Palette()
+        self.palette.itemDoubleClicked.connect(lambda item: self.add_element(item.data(Qt.UserRole)))
+        palette_box = QWidget()
+        pl = QVBoxLayout(palette_box)
+        pl.setContentsMargins(4, 4, 4, 4)
+        pl.addWidget(QLabel("<b>Elementos</b><br><small>Arrástralos a la rejilla</small>"))
+        pl.addWidget(self.palette)
+        self.name_edit = QLineEdit(self.dashboard.name)
+        self.name_edit.textEdited.connect(self._rename)
+        pl.addWidget(QLabel("Nombre del tablero:"))
+        pl.addWidget(self.name_edit)
+
+        self.properties = PropertiesPanel()
+        self.properties.changed.connect(self._on_properties_changed)
+
+        splitter = QSplitter()
+        splitter.addWidget(palette_box)
+        splitter.addWidget(self.view)
+        splitter.addWidget(self.properties)
+        splitter.setSizes([200, 750, 300])
+        self.setCentralWidget(splitter)
+        self._build_toolbar()
+        self._load_items()
+        self._update_title()
+
+    def _build_toolbar(self):
+        bar = QToolBar("Tablero")
+        self.addToolBar(bar)
+
+        def action(text, slot, shortcut=None, tip=None):
+            a = QAction(text, self)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            if tip:
+                a.setToolTip(tip)
+            a.triggered.connect(slot)
+            bar.addAction(a)
+            return a
+
+        action("Nuevo", self.new_dashboard, "Ctrl+N")
+        action("Abrir…", self.open_dialog, "Ctrl+O")
+        action("Guardar", self.save, "Ctrl+S")
+        action("Guardar como…", lambda: self.save(ask=True), "Ctrl+Shift+S")
+        bar.addSeparator()
+        action("Duplicar", self.duplicate_selected, "Ctrl+D")
+        action("Eliminar", self.delete_selected, QKeySequence(QKeySequence.Delete).toString())
+        bar.addSeparator()
+        bar.addWidget(QLabel(" Rejilla: "))
+        self.grid_spin = QSpinBox()
+        self.grid_spin.setRange(5, 50)
+        self.grid_spin.setSuffix(" px")
+        self.grid_spin.setValue(self.dashboard.grid)
+        self.grid_spin.valueChanged.connect(self._set_grid)
+        bar.addWidget(self.grid_spin)
+        bar.addSeparator()
+        apply = action("✔ Usar en el análisis", self.apply, "Ctrl+Return",
+                       "Usar este tablero en la vista de análisis")
+        font = apply.font()
+        font.setBold(True)
+        apply.setFont(font)
+
+    # --- elements -----------------------------------------------------------
+
+    def _load_items(self):
+        self.scene.clear()
+        self.items = {}
+        for element in self.dashboard.elements:
+            self._add_item(element)
+        self.properties.set_element(None)
+
+    def _add_item(self, element):
+        item = ElementItem(element, self)
+        self.scene.addItem(item)
+        self.items[element.id] = item
+        return item
+
+    def add_element(self, type_, pos: QPointF = None):
+        grid = self.dashboard.grid
+        if pos is None:
+            bottom = max((e.y + e.h for e in self.dashboard.elements), default=0)
+            pos = QPointF(0, bottom + (grid if self.dashboard.elements else 0))
+        element = new_element(type_, max(0, snap(pos.x(), grid)), max(0, snap(pos.y(), grid)), grid)
+        existing = {e.label for e in self.dashboard.elements}
+        base, n = element.label, 2
+        while element.label in existing:
+            element.label = f"{base} {n}"
+            n += 1
+        self.dashboard.elements.append(element)
+        item = self._add_item(element)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self.mark_dirty()
+        return element
+
+    def selected_elements(self):
+        return [i.element for i in self.scene.selectedItems() if isinstance(i, ElementItem)]
+
+    def delete_selected(self):
+        for element in self.selected_elements():
+            self.scene.removeItem(self.items.pop(element.id))
+            self.dashboard.elements.remove(element)
+            self.mark_dirty()
+
+    def duplicate_selected(self):
+        grid = self.dashboard.grid
+        new_items = []
+        for element in self.selected_elements():
+            copy = element.copy()
+            copy.id = new_element(copy.type, 0, 0, grid).id
+            copy.x += grid
+            copy.y += grid
+            copy.label += " (copia)"
+            copy.hotkey = ""
+            for o in copy.options:
+                o.hotkey = ""
+            self.dashboard.elements.append(copy)
+            new_items.append(self._add_item(copy))
+        if new_items:
+            self.scene.clearSelection()
+            for item in new_items:
+                item.setSelected(True)
+            self.mark_dirty()
+
+    def element_geometry_changed(self, item):
+        item.update()
+
+    def _on_selection(self):
+        selected = self.selected_elements()
+        self.properties.set_element(selected[0] if len(selected) == 1 else None)
+
+    def _on_properties_changed(self):
+        element = self.properties.element
+        if element is not None and element.id in self.items:
+            self.items[element.id].update()
+        self.mark_dirty()
+
+    def _set_grid(self, value):
+        self.dashboard.grid = value
+        self.scene.update()
+        self.mark_dirty()
+
+    def _rename(self, text):
+        self.dashboard.name = text
+        self.mark_dirty()
+
+    # --- files --------------------------------------------------------------
+
+    def mark_dirty(self):
+        self.dirty = True
+        self._update_title()
+
+    def _update_title(self):
+        name = self.path.name if self.path else "sin guardar"
+        self.setWindowTitle(f"Editor de tableros — {self.dashboard.name} ({name}){' •' if self.dirty else ''}")
+
+    def _confirm_problems(self, action_text) -> bool:
+        problems = self.dashboard.validate(self.reserved_keys)
+        if not problems:
+            return True
+        answer = QMessageBox.warning(
+            self, "Revisa el tablero",
+            "Se han encontrado estos problemas:\n\n• " + "\n• ".join(problems)
+            + f"\n\n¿{action_text} igualmente?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer == QMessageBox.Yes
+
+    def _confirm_discard(self) -> bool:
+        if not self.dirty:
+            return True
+        answer = QMessageBox.question(
+            self, "Cambios sin guardar", "El tablero tiene cambios sin guardar. ¿Quieres guardarlos?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if answer == QMessageBox.Save:
+            return self.save()
+        return answer == QMessageBox.Discard
+
+    def new_dashboard(self):
+        if not self._confirm_discard():
+            return
+        self._set_dashboard(Dashboard(), None)
+
+    def open_dialog(self):
+        if not self._confirm_discard():
+            return
+        start = str(self.path.parent) if self.path else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Abrir plantilla de tablero", start, TEMPLATE_FILTER)
+        if path:
+            try:
+                self._set_dashboard(Dashboard.load(path), path)
+            except (OSError, DashboardError, ValueError, TypeError) as exc:
+                QMessageBox.warning(self, "No se pudo abrir la plantilla", f"{path}:\n{exc}")
+
+    def _set_dashboard(self, dashboard, path):
+        self.dashboard = dashboard
+        self.path = Path(path) if path else None
+        self.name_edit.setText(dashboard.name)
+        self.grid_spin.blockSignals(True)
+        self.grid_spin.setValue(dashboard.grid)
+        self.grid_spin.blockSignals(False)
+        self._load_items()
+        self.dirty = False
+        self._update_title()
+
+    def save(self, ask=False) -> bool:
+        if not self._confirm_problems("Guardar"):
+            return False
+        path = self.path
+        if ask or path is None:
+            suggested = str(path) if path else str(Path.home() / f"{self.dashboard.name}.json")
+            chosen, _ = QFileDialog.getSaveFileName(self, "Guardar plantilla de tablero", suggested, TEMPLATE_FILTER)
+            if not chosen:
+                return False
+            path = Path(chosen)
+        try:
+            self.dashboard.save(path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Error al guardar", f"No se pudo guardar {path}:\n{exc}")
+            return False
+        self.path = path
+        self.dirty = False
+        self._update_title()
+        self.statusBar().showMessage(f"Plantilla guardada en {path}", 5000)
+        return True
+
+    def apply(self):
+        if not self._confirm_problems("Usar el tablero"):
+            return
+        self.applied.emit(self.dashboard.copy(), self.path)
+        self.statusBar().showMessage("Tablero aplicado a la vista de análisis", 5000)
+
+    def closeEvent(self, event):
+        if self._confirm_discard():
+            event.accept()
+        else:
+            event.ignore()

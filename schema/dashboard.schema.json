@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "coachview-dashboard-v1",
+  "title": "CoachView — plantilla de tablero de etiquetado",
+  "description": "Disposición en rejilla de botones de evento, descriptores, campo de juego y etiquetas. Posiciones y tamaños en píxeles, múltiplos de `grid`.",
+  "type": "object",
+  "required": [
+    "format",
+    "version",
+    "elements"
+  ],
+  "properties": {
+    "format": {
+      "const": "coachview-dashboard"
+    },
+    "version": {
+      "const": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "grid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "elements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/element"
+      }
+    }
+  },
+  "$defs": {
+    "hotkey": {
+      "type": "string",
+      "description": "Tecla en formato QKeySequence portable (p. ej. \"1\", \"Q\", \"F5\", \"Shift+1\"); vacía si no tiene."
+    },
+    "element": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "x",
+        "y",
+        "w",
+        "h"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "event_point",
+            "event_duration",
+            "descriptor",
+            "pitch",
+            "label"
+          ]
+        },
+        "x": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "w": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "h": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "label": {
+          "type": "string"
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "hotkey": {
+          "$ref": "#/$defs/hotkey"
+        },
+        "lead_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "event_duration: tiempo previo a la pulsación."
+        },
+        "lag_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "event_duration: tiempo posterior a la pulsación."
+        },
+        "display": {
+          "enum": [
+            "buttons",
+            "dropdown"
+          ],
+          "description": "descriptor: botones o desplegable."
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "hotkey": {
+                "$ref": "#/$defs/hotkey"
+              }
+            }
+          }
+        },
+        "length_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "pitch: largo real del campo."
+        },
+        "width_m": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "pitch: ancho real del campo."
+        }
+      }
+    }
+  }
+}

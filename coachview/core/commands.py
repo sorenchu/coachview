@@ -114,3 +114,18 @@ class TextEditCommand(_Command):
 
     def undo(self):
         self.item.setPlainText(self.old_text)
+
+
+class CalibrationCommand(QUndoCommand):
+    def __init__(self, view, old_value, new_value):
+        super().__init__("Calibrar escala" if new_value else "Quitar calibración")
+        self.frame = None
+        self.view = view
+        self.old_value = old_value
+        self.new_value = new_value
+
+    def redo(self):
+        self.view.apply_calibration(self.new_value)
+
+    def undo(self):
+        self.view.apply_calibration(self.old_value)
