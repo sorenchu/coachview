@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..models.dashboard import DESCRIPTOR, EVENT_DURATION, LABEL, PITCH, Dashboard
+from ..models.dashboard import DESCRIPTOR, EVENT_DURATION, EVENT_TOGGLE, PITCH, Dashboard
+from ..models.event import format_time
 from .pitch import PitchWidget
 
 NO_VALUE = "—"
@@ -32,13 +33,19 @@ def button_style(color: str, checked_border=True) -> str:
         f" border-radius: 6px; font-weight: bold; padding: 2px; }}"
         f"QPushButton:hover {{ background: {bg.lighter(115).name()}; }}"
         f"QPushButton:pressed {{ background: {bg.darker(120).name()}; }}"
-        + (f"QPushButton:checked {{ border: 3px solid #ffcc00; }}" if checked_border else "")
+        + ("QPushButton:checked { border: 3px solid #ffcc00; }" if checked_border else "")
         + "QPushButton:disabled { background: #b0b0b0; color: #e0e0e0; border-color: #a0a0a0; }"
     )
 
 
 def duration_caption(element) -> str:
+    if element.type == EVENT_TOGGLE:
+        return "⏺ inicio / fin"
     return f"−{element.lead_ms / 1000:g}s / +{element.lag_ms / 1000:g}s"
+
+
+RECORDING_STYLE = ("QPushButton { background: #c62828; color: white; border: 3px solid #ffeb3b;"
+                   " border-radius: 6px; font-weight: bold; padding: 2px; }")
 
 
 class DescriptorWidget(QFrame):
@@ -113,6 +120,7 @@ class DescriptorWidget(QFrame):
 
 class DashboardPanel(QWidget):
     eventRequested = Signal(object)        # DashboardElement of an event button
+    cancelRecordingRequested = Signal(str)  # element id of a recording button
     qualifierChosen = Signal(str, object)  # descriptor name, value or None
     locationChosen = Signal(float, float)
 
@@ -123,6 +131,7 @@ class DashboardPanel(QWidget):
         self.pitch = None
         self.event_buttons = {}
         self._event = None
+        self._recording_ids = set()
 
     def set_dashboard(self, dashboard: Dashboard):
         for child in self.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
@@ -130,6 +139,7 @@ class DashboardPanel(QWidget):
         self.dashboard = dashboard
         self.descriptors = {}
         self.event_buttons = {}
+        self._recording_ids = set()
         self.pitch = None
         width = height = 0
         for element in dashboard.elements:
@@ -143,18 +153,32 @@ class DashboardPanel(QWidget):
         self.resize(width + 4, height + 4)
         self.show_event(self._event)
 
+    @staticmethod
+    def _caption(element) -> str:
+        text = element.label
+        if element.type in (EVENT_DURATION, EVENT_TOGGLE):
+            text += f"\n{duration_caption(element)}"
+        if element.hotkey:
+            text += f"\n[{element.hotkey}]"
+        return text
+
     def _build(self, element):
         if element.is_event:
-            text = element.label
-            if element.type == EVENT_DURATION:
-                text += f"\n{duration_caption(element)}"
-            if element.hotkey:
-                text += f"\n[{element.hotkey}]"
-            button = QPushButton(text)
+            button = QPushButton(self._caption(element))
             button.setFocusPolicy(Qt.NoFocus)
             button.setStyleSheet(button_style(element.color, checked_border=False))
-            button.setToolTip(("Evento con duración " + duration_caption(element))
-                              if element.type == EVENT_DURATION else "Evento puntual")
+            if element.type == EVENT_TOGGLE:
+                tip = "Evento de grabación: pulsa para empezar y otra vez para terminar (clic derecho: cancelar)"
+                if element.group:
+                    tip += f". Grupo exclusivo «{element.group}»"
+                button.setContextMenuPolicy(Qt.CustomContextMenu)
+                button.customContextMenuRequested.connect(
+                    lambda _pos, e=element: e.id in self._recording_ids and self.cancelRecordingRequested.emit(e.id))
+            elif element.type == EVENT_DURATION:
+                tip = "Evento con duración " + duration_caption(element)
+            else:
+                tip = "Evento puntual"
+            button.setToolTip(tip)
             button.clicked.connect(lambda _=False, e=element: self.eventRequested.emit(e))
             self.event_buttons[element.id] = button
             return button
@@ -164,7 +188,7 @@ class DashboardPanel(QWidget):
             self.descriptors[element.label] = widget
             return widget
         if element.type == PITCH:
-            self.pitch = PitchWidget(element.length_m, element.width_m, element.color)
+            self.pitch = PitchWidget(element.pitch_spec(), element.color)
             self.pitch.clicked.connect(self.locationChosen)
             return self.pitch
         label = QLabel(element.label)
@@ -182,6 +206,23 @@ class DashboardPanel(QWidget):
         if self.pitch is not None:
             self.pitch.setEnabled(event is not None)
             self.pitch.set_marker(event.location if event else None, other_locations)
+
+    def show_recordings(self, recordings: dict, position_ms: int):
+        """`recordings`: element id -> start ms. Recording buttons show REC and the elapsed time."""
+        for element in self.dashboard.event_buttons():
+            if element.type != EVENT_TOGGLE or element.id not in self.event_buttons:
+                continue
+            button = self.event_buttons[element.id]
+            if element.id in recordings:
+                elapsed = max(0, position_ms - recordings[element.id])
+                key = f"\n[{element.hotkey}]" if element.hotkey else ""
+                button.setText(f"⏺ REC {format_time(elapsed)}\n{element.label}{key}")
+                if element.id not in self._recording_ids:
+                    button.setStyleSheet(RECORDING_STYLE)
+            elif element.id in self._recording_ids:
+                button.setText(self._caption(element))
+                button.setStyleSheet(button_style(element.color, checked_border=False))
+        self._recording_ids = set(recordings) & set(self.event_buttons)
 
     def hotkey_bindings(self):
         """[(key, callback, description)] for every hotkey in the dashboard."""

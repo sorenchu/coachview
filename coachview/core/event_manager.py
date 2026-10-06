@@ -7,7 +7,7 @@ Every change goes through the shared QUndoStack, so Ctrl+Z also undoes tags.
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QUndoCommand
 
-from ..models.dashboard import EVENT_DURATION, DashboardElement
+from ..models.dashboard import EVENT_DURATION, EVENT_TOGGLE, DashboardElement
 from ..models.event import (
     DEFAULT_POINT_AFTER_MS,
     DEFAULT_POINT_BEFORE_MS,
@@ -65,6 +65,7 @@ class EventManager(QObject):
     eventsChanged = Signal()
     eventTagged = Signal(str)       # id of an event created by the user
     eventUpdated = Signal(str)
+    recordingChanged = Signal()     # a recording started, stopped or was cancelled
 
     def __init__(self, undo_stack, parent=None):
         super().__init__(parent)
@@ -74,6 +75,8 @@ class EventManager(QObject):
         self.point_after_ms = DEFAULT_POINT_AFTER_MS
         self.video_duration_ms = 0
         self._annotation_times: list[tuple[str, int]] = []
+        # element id -> (element, start position) of interactive recordings in progress
+        self._recordings: dict[str, tuple[DashboardElement, int]] = {}
 
     # --- queries ------------------------------------------------------------
 
@@ -111,7 +114,9 @@ class EventManager(QObject):
     # --- user actions (undoable) --------------------------------------------
 
     def tag(self, element: DashboardElement, position_ms: int) -> Event:
-        """Create an event for a dashboard button pressed at `position_ms`."""
+        """Create an event for a point/duration button pressed at `position_ms`."""
+        if element.type == EVENT_TOGGLE:
+            raise ValueError("los eventos de grabación se crean con toggle()")
         position_ms = max(0, int(position_ms))
         if element.type == EVENT_DURATION:
             start = max(0, position_ms - element.lead_ms)
@@ -128,6 +133,72 @@ class EventManager(QObject):
         self.undo_stack.push(AddEventsCommand(self, [event], f"Etiquetar «{element.label}»"))
         self.eventTagged.emit(event.id)
         return event
+
+    # --- interactive recordings (event_toggle buttons) ------------------------
+
+    def recordings(self) -> dict[str, int]:
+        """element id -> start position (ms) of the recordings in progress."""
+        return {eid: start for eid, (_e, start) in self._recordings.items()}
+
+    def is_recording(self, element_id) -> bool:
+        return element_id in self._recordings
+
+    def toggle(self, element: DashboardElement, position_ms: int) -> Event | None:
+        """First press starts recording; the second one ends it and returns the new event."""
+        if element.id in self._recordings:
+            return self.stop_recording(element.id, position_ms)
+        self.start_recording(element, position_ms)
+        return None
+
+    def start_recording(self, element: DashboardElement, position_ms: int) -> list[Event]:
+        """Start recording `element`; returns the events closed because they share its group."""
+        closed = []
+        if element.group:
+            for other_id, (other, _start) in list(self._recordings.items()):
+                if other.group == element.group:
+                    event = self.stop_recording(other_id, position_ms)
+                    if event:
+                        closed.append(event)
+        self._recordings[element.id] = (element, max(0, int(position_ms)))
+        self.recordingChanged.emit()
+        return closed
+
+    def stop_recording(self, element_id, position_ms: int) -> Event | None:
+        element, start = self._recordings.pop(element_id, (None, None))
+        if element is None:
+            return None
+        end = max(0, int(position_ms))
+        start, end = min(start, end), max(start, end)  # the user may have scrubbed backwards
+        start = max(0, start - element.lead_ms)
+        end += element.lag_ms
+        if self.video_duration_ms:
+            end = min(end, self.video_duration_ms)
+        event = Event(category_id=element.id, category=element.label, kind=DURATION,
+                      timestamp_ms=start, start_ms=start, end_ms=end, color=element.color)
+        event.drawings = self._drawings_for(event)
+        self.recordingChanged.emit()
+        self.undo_stack.push(AddEventsCommand(self, [event], f"Grabar «{element.label}»"))
+        self.eventTagged.emit(event.id)
+        return event
+
+    def cancel_recording(self, element_id=None):
+        """Discard one recording (or all of them) without creating events."""
+        if element_id is None:
+            self._recordings.clear()
+        else:
+            self._recordings.pop(element_id, None)
+        self.recordingChanged.emit()
+
+    def set_details(self, event_id, qualifiers: dict, location):
+        """Replace qualifiers and location in one undoable step (descriptor dialog)."""
+        old = self._events.get(event_id)
+        if old is None:
+            return
+        new = old.copy()
+        new.qualifiers = {k: v for k, v in qualifiers.items() if v}
+        new.location = tuple(location) if location else None
+        if new.qualifiers != old.qualifiers or new.location != old.location:
+            self.undo_stack.push(UpdateEventCommand(self, old, new, f"Descriptores de «{old.category}»"))
 
     def remove(self, event_ids):
         events = [self._events[i] for i in event_ids if i in self._events]
@@ -176,6 +247,8 @@ class EventManager(QObject):
         self.eventsChanged.emit()
 
     def clear(self):
+        self._recordings.clear()
+        self.recordingChanged.emit()
         self.replace_all([])
 
     # --- drawings -----------------------------------------------------------

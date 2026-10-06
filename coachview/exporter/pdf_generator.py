@@ -9,7 +9,7 @@ from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPdfWriter, QTextDocum
 
 from ..core import stats
 from ..models.event import format_time
-from .tabular import pitch_size, report_charts
+from .tabular import pitch_spec, report_charts
 
 CSS = """
 body { font-family: 'DejaVu Sans', sans-serif; font-size: 9pt; color: #222; }
@@ -39,9 +39,9 @@ def _table(header, rows, numeric=()):
 
 def build_html(events, dashboard, video_name, chart_names):
     total = len(events)
-    length, width = pitch_size(dashboard)
+    spec = pitch_spec(dashboard)
     parts = [
-        f"<h1>Informe de análisis</h1>",
+        "<h1>Informe de análisis</h1>",
         f'<p class="meta">Vídeo: <b>{escape(video_name or "—")}</b> · '
         f'Tablero: <b>{escape(dashboard.name if dashboard else "—")}</b> · '
         f'Generado: {datetime.now():%d/%m/%Y %H:%M} · Eventos: <b>{total}</b></p>',
@@ -74,7 +74,7 @@ def build_html(events, dashboard, video_name, chart_names):
     names = stats.descriptor_names(events, dashboard)
     rows = []
     for e in events:
-        position = f"{e.location[0] * length:.1f}, {e.location[1] * width:.1f} m" if e.location else ""
+        position = "{:.1f}, {:.1f} m".format(*spec.to_meters(e.location)) if e.location else ""
         rows.append([format_time(e.start_ms), format_time(e.end_ms), e.category,
                      f"{e.duration_ms / 1000:.1f} s" if e.kind == "duration" else "puntual",
                      "; ".join(f"{n}: {e.qualifiers[n]}" for n in names if n in e.qualifiers),

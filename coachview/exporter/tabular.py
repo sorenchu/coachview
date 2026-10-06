@@ -5,25 +5,24 @@ import io
 from pathlib import Path
 
 from ..core import stats
+from ..models.pitch import PitchSpec
 from ..models.event import format_time
 from . import charts
 
 
-def pitch_size(dashboard):
-    pitch = dashboard.pitch() if dashboard else None
-    return (pitch.length_m, pitch.width_m) if pitch else (105.0, 68.0)
+def pitch_spec(dashboard) -> PitchSpec:
+    return dashboard.pitch_spec() if dashboard else PitchSpec()
 
 
 def event_rows(events, dashboard=None):
     """Header and rows shared by CSV and Excel."""
     names = stats.descriptor_names(events, dashboard)
-    length, width = pitch_size(dashboard)
+    spec = pitch_spec(dashboard)
     header = ["id", "categoria", "tipo", "timestamp_ms", "inicio_ms", "fin_ms", "inicio", "fin",
               "duracion_ms", *names, "x_m", "y_m", "num_dibujos", "dibujos"]
     rows = []
     for e in events:
-        x = round(e.location[0] * length, 2) if e.location else None
-        y = round(e.location[1] * width, 2) if e.location else None
+        x, y = (round(v, 2) for v in spec.to_meters(e.location)) if e.location else (None, None)
         rows.append([
             e.id, e.category, "duración" if e.kind == "duration" else "puntual",
             e.timestamp_ms, e.start_ms, e.end_ms, format_time(e.start_ms), format_time(e.end_ms),
@@ -129,9 +128,8 @@ def report_charts(events, dashboard=None) -> list[bytes]:
             images.append(charts.figure_png(fig))
     points = stats.locations(events)
     if points:
-        length, width = pitch_size(dashboard)
         fig = charts.new_figure(7, 4.6)
-        charts.draw_heatmap(fig, points, length, width)
+        charts.draw_heatmap(fig, points, pitch_spec(dashboard))
         images.append(charts.figure_png(fig))
     return images
 

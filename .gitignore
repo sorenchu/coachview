@@ -1,1 +1,3 @@
-coachview/__pycache__/
+coachview/__pycache__/*
+coachview/ui/__pycache__/*
+*.pyc

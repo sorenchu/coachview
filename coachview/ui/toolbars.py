@@ -30,7 +30,8 @@ TOOLS = [
 def reserved_keys() -> set[str]:
     """Keys the application already uses; dashboard hotkeys must avoid them."""
     keys = {f"Shift+{t[3]}" for t in TOOLS if t}
-    keys |= {"Space", "Left", "Right", "Del", "Backspace", "Esc", "Return", "Enter", "Tab"}
+    keys |= {"Space", "Left", "Right", "Shift+Left", "Shift+Right", "Del", "Backspace", "Esc", "Return",
+             "Enter", "Tab"}
     return keys
 
 

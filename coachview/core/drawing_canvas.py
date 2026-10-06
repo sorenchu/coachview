@@ -8,7 +8,7 @@ video and drawings together, so they can never drift apart.
 from dataclasses import replace
 
 from PySide6.QtCore import QRectF, QSizeF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QUndoStack
+from PySide6.QtGui import QColor, QImage, QPainter, QUndoStack
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QInputDialog
 
@@ -229,6 +229,32 @@ class VideoOverlayView(QGraphicsView):
             if isinstance(item, Annotation) and item.isVisible():
                 return item
         return None
+
+    def render_overlay(self, frame: int) -> QImage:
+        """Transparent image at video resolution with the drawings of `frame` (as shown on screen)."""
+        self.finish_text_editing()
+        size = self.video_size.toSize()
+        image = QImage(size, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        saved = [(item, item.isVisible()) for item in self._scene.items() if item.parentItem() is None]
+        selection = self._scene.selectedItems()
+        self._scene.clearSelection()
+        try:
+            self.video_item.setVisible(False)
+            self.selection_frame.setVisible(False)
+            for f, items in self._annotations.items():
+                for item in items:
+                    item.setVisible(f == frame)
+            painter = QPainter(image)
+            painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform)
+            self._scene.render(painter, QRectF(image.rect()), self._scene.sceneRect())
+            painter.end()
+        finally:
+            for item, visible in saved:
+                item.setVisible(visible)
+            for item in selection:
+                item.setSelected(True)
+        return image
 
     # --- registry (used by undo commands) -----------------------------------
 

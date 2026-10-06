@@ -12,6 +12,8 @@ def main() -> int:
     window.show()
     if len(sys.argv) > 1:
         window.open_file(sys.argv[1])
+    else:
+        window.restore_session()
     return app.exec()
 
 

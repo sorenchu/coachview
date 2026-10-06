@@ -1,13 +1,13 @@
 """Clip playlist built from the matrix (or the event list), with FFmpeg export."""
 
+import shutil
+import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QDoubleSpinBox,
-    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.clip_export import NONE, drawings_in, plan
 from ..exporter.ffmpeg_wrapper import ClipExporter, merge_overlaps
+from .export_dialog import ExportDialog
 from ..models.event import format_time
 from .event_list import qualifiers_text, swatch
 
@@ -29,10 +31,15 @@ class PlaylistWidget(QWidget):
     playRequested = Signal(list, int)   # [(start_ms, end_ms)], index to start at
     stopRequested = Signal()
 
-    def __init__(self, manager, video_path_provider, parent=None):
+    exportFinished = Signal(bool, str)
+
+    def __init__(self, manager, video_path_provider, settings, export_options=dict, drawings=None, parent=None):
         super().__init__(parent)
         self.manager = manager
         self.video_path_provider = video_path_provider
+        self.settings = settings
+        self.export_options = export_options  # () -> {"ffmpeg_path", "crf", "preset"}
+        self.drawings = drawings              # object with times() -> [ms] and render(ms) -> QImage
         self.title = "Lista de reproducción"
         self.event_ids = []
         self.exporter = None
@@ -50,8 +57,6 @@ class PlaylistWidget(QWidget):
         self.after_spin = self._seconds_spin(manager.point_after_ms)
         for spin in (self.before_spin, self.after_spin):
             spin.valueChanged.connect(self._margins_changed)
-        self.merge_check = QCheckBox("Unir clips solapados al exportar")
-        self.merge_check.setChecked(True)
 
         play_all = QPushButton("▶ Reproducir todo")
         play_all.clicked.connect(lambda: self.play(0))
@@ -71,7 +76,6 @@ class PlaylistWidget(QWidget):
         margins.addWidget(QLabel("después"))
         margins.addWidget(self.after_spin)
         margins.addStretch(1)
-        margins.addWidget(self.merge_check)
         buttons = QHBoxLayout()
         for b in (play_all, play_from, stop):
             buttons.addWidget(b)
@@ -154,37 +158,51 @@ class PlaylistWidget(QWidget):
     def export(self):
         src = self.video_path_provider()
         clips = self.clips()
-        if not src or not clips:
+        if not src or not clips or self.exporter is not None:
             return
-        if self.merge_check.isChecked():
-            clips = merge_overlaps(clips)
         safe_title = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in self.title).strip() or "clips"
-        suggested = str(Path(src).with_name(f"{Path(src).stem} - {safe_title}.mp4"))
-        output, _ = QFileDialog.getSaveFileName(self, "Exportar clips a vídeo", suggested, "Vídeo MP4 (*.mp4)")
-        if not output:
+        suggested = Path(src).with_name(f"{Path(src).stem} - {safe_title}.mp4")
+        drawing_times = self.drawings.times() if self.drawings else []
+        dialog = ExportDialog(self.settings, suggested, len(clips), sum(e - s for s, e in clips),
+                              len(drawings_in(clips, drawing_times)), self)
+        if not dialog.exec():
             return
-        if not output.lower().endswith(".mp4"):
-            output += ".mp4"
+        options = dialog.values()
+        output = options["output"]
         if Path(output).resolve() == Path(src).resolve():
             QMessageBox.warning(self, "Exportar clips", "El archivo de salida no puede ser el vídeo original.")
             return
+        if options["merge"]:
+            clips = merge_overlaps(clips)
 
-        dialog = QProgressDialog(f"Exportando {len(clips)} clips con FFmpeg…", "Cancelar", 0, 1000, self)
-        dialog.setWindowTitle("Exportar vídeo")
-        dialog.setWindowModality(Qt.WindowModal)
-        dialog.setMinimumDuration(0)
-        dialog.setValue(0)
-        self.exporter = ClipExporter(self)
-        self.exporter.progress.connect(lambda f: dialog.setValue(int(f * 1000)))
-        dialog.canceled.connect(self.exporter.cancel)
+        # Burn-in: one transparent PNG per annotated frame inside the clips.
+        temp_dir = Path(tempfile.mkdtemp(prefix="coachview-export-"))
+        drawings = []
+        if options["drawings"]:
+            for t in drawings_in(clips, drawing_times):
+                png = temp_dir / f"{t}.png"
+                self.drawings.render(t).save(str(png))
+                drawings.append((t, png))
+        segments = plan(clips, drawings, options["mode"] if drawings else NONE, options["hold_ms"])
+
+        progress = QProgressDialog(f"Exportando {len(clips)} clips con FFmpeg…", "Cancelar", 0, 1000, self)
+        progress.setWindowTitle("Exportar vídeo")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        self.exporter = ClipExporter(self, **self.export_options())
+        self.exporter.progress.connect(lambda f: progress.setValue(int(f * 1000)))
+        progress.canceled.connect(self.exporter.cancel)
 
         def done(ok, message):
-            dialog.reset()
+            progress.reset()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            self.exporter = None
+            self.exportFinished.emit(ok, message)
             if ok:
                 QMessageBox.information(self, "Exportar vídeo", message)
             else:
                 QMessageBox.warning(self, "Exportar vídeo", message)
-            self.exporter = None
 
         self.exporter.finished.connect(done)
-        self.exporter.start(src, clips, output)
+        self.exporter.start_segments(src, segments, output)

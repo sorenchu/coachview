@@ -38,6 +38,8 @@ class EventListWidget(QWidget):
     deleteRequested = Signal(list)        # event ids
     setStartRequested = Signal(str)
     setEndRequested = Signal(str)
+    detailsRequested = Signal(str)        # edit descriptors / position
+    exportRequested = Signal(list)        # event ids to export as an MP4
 
     def __init__(self, manager, parent=None):
         super().__init__(parent)
@@ -166,7 +168,8 @@ class EventListWidget(QWidget):
         if not ids:
             return
         menu = QMenu(self)
-        actions = [
+        actions = [("Editar descriptores…", lambda: self.detailsRequested.emit(ids[0]))] if len(ids) == 1 else []
+        actions += [
             ("▶ Reproducir clip" if len(ids) == 1 else "▶ Reproducir clips", lambda: self.playRequested.emit(ids)),
             ("Ir al evento", lambda: self.eventActivated.emit(ids[0])),
         ]
@@ -175,6 +178,7 @@ class EventListWidget(QWidget):
                 ("Fijar inicio en el tiempo actual", lambda: self.setStartRequested.emit(ids[0])),
                 ("Fijar fin en el tiempo actual", lambda: self.setEndRequested.emit(ids[0])),
             ]
+        actions.append(("Exportar clips a MP4…", lambda: self.exportRequested.emit(ids)))
         actions.append(("Eliminar", lambda: self.deleteRequested.emit(ids)))
         for text, slot in actions:
             action = QAction(text, menu)

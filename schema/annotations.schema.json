@@ -367,7 +367,7 @@
               "maxItems": 2
             }
           ],
-          "description": "Posición normalizada en el campo: x a lo largo (0 = izquierda), y hacia abajo (0 = arriba)."
+          "description": "Posición normalizada sobre toda el área dibujada del campo (en rugby incluye las zonas de marca): x a lo largo (0 = línea de balón muerto izquierda), y hacia abajo (0 = arriba)."
         },
         "drawings": {
           "type": "array",

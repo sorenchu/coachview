@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QGraphicsItem,
     QGraphicsObject,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QKeySequenceEdit,
     QLabel,
     QLineEdit,
@@ -47,14 +47,17 @@ from ..models.dashboard import (
     DESCRIPTOR,
     ELEMENT_TYPES,
     EVENT_DURATION,
+    EVENT_TOGGLE,
     LABEL,
     PITCH,
     TYPE_NAMES,
     Dashboard,
-    DashboardError,
     DescriptorOption,
     new_element,
 )
+from ..core.library import LibraryError
+from ..models.pitch import DEFAULTS as PITCH_DEFAULTS
+from ..models.pitch import RUGBY, SPORTS
 from .dashboard_panel import duration_caption, text_color_for
 from .pitch import paint_pitch, pitch_rect
 
@@ -180,14 +183,14 @@ class ElementItem(QGraphicsObject):
             font = QFont()
             font.setBold(True)
             painter.setFont(font)
-            text = e.label + (f"\n{duration_caption(e)}" if e.type == EVENT_DURATION else "")
+            text = e.label + (f"\n{duration_caption(e)}" if e.type in (EVENT_DURATION, EVENT_TOGGLE) else "")
             painter.drawText(rect, Qt.AlignCenter | Qt.TextWordWrap, text)
             if e.hotkey:
                 self._badge(painter, rect, e.hotkey)
         elif e.type == DESCRIPTOR:
             self._paint_descriptor(painter, rect, color)
         elif e.type == PITCH:
-            paint_pitch(painter, pitch_rect(rect, e.length_m, e.width_m, 2), e.length_m, e.width_m, color)
+            paint_pitch(painter, pitch_rect(rect, e.pitch_spec(), 2), e.pitch_spec(), color)
         else:
             painter.setPen(color)
             font = QFont()
@@ -373,8 +376,18 @@ class PropertiesPanel(QWidget):
             hotkey = HotkeyEdit(element.hotkey)
             hotkey.changed.connect(lambda k: self._set("hotkey", k))
             form.addRow("Tecla:", hotkey)
-        if element.type == EVENT_DURATION:
-            for attr, label in (("lead_ms", "Tiempo previo (s):"), ("lag_ms", "Tiempo posterior (s):")):
+        if element.type == EVENT_TOGGLE:
+            group = QLineEdit(element.group)
+            group.setPlaceholderText("Opcional, p. ej. «Posesión»")
+            group.setToolTip("Al iniciar una grabación se terminan las demás del mismo grupo")
+            group.textEdited.connect(lambda t: self._set("group", t.strip()))
+            form.addRow("Grupo exclusivo:", group)
+            form.addRow(QLabel("<small>Primera pulsación: inicio. Segunda pulsación: fin.</small>"))
+        if element.type in (EVENT_DURATION, EVENT_TOGGLE):
+            labels = (("lead_ms", "Tiempo previo (s):"), ("lag_ms", "Tiempo posterior (s):"))
+            if element.type == EVENT_TOGGLE:
+                labels = (("lead_ms", "Margen antes del inicio (s):"), ("lag_ms", "Margen tras el fin (s):"))
+            for attr, label in labels:
                 spin = QDoubleSpinBox()
                 spin.setRange(0, 600)
                 spin.setSingleStep(0.5)
@@ -391,12 +404,36 @@ class PropertiesPanel(QWidget):
             form.addRow("Mostrar como:", display)
             form.addRow(self._options_editor(element))
         if element.type == PITCH:
-            for attr, label in (("length_m", "Largo (m):"), ("width_m", "Ancho (m):")):
+            sport = QComboBox()
+            for key, name in SPORTS.items():
+                sport.addItem(name, key)
+            sport.setCurrentIndex(max(0, sport.findData(element.sport)))
+            form.addRow("Deporte:", sport)
+            spins = {}
+            for attr, label, low, high in (("length_m", "Largo entre líneas de marca (m):", 10, 200),
+                                           ("width_m", "Ancho (m):", 10, 150),
+                                           ("in_goal_m", "Zona de marca (m):", 0, 30)):
                 spin = QDoubleSpinBox()
-                spin.setRange(10, 200)
+                spin.setRange(low, high)
                 spin.setValue(getattr(element, attr))
                 spin.valueChanged.connect(lambda v, a=attr: self._set(a, v))
                 form.addRow(label, spin)
+                spins[attr] = spin
+            spins["in_goal_m"].setEnabled(element.sport == RUGBY)
+
+            def change_sport(index):
+                key = sport.itemData(index)
+                element.sport = key
+                # Switching sport resets the dimensions to that sport's standard pitch.
+                for attr, value in zip(("length_m", "width_m", "in_goal_m"), PITCH_DEFAULTS[key]):
+                    spins[attr].blockSignals(True)
+                    spins[attr].setValue(value)
+                    spins[attr].blockSignals(False)
+                    setattr(element, attr, value)
+                spins["in_goal_m"].setEnabled(key == RUGBY)
+                self.changed.emit()
+
+            sport.currentIndexChanged.connect(change_sport)
         if element.type == LABEL:
             form.addRow(QLabel("<i>Texto de sección, sin función de etiquetado.</i>"))
 
@@ -483,14 +520,16 @@ class PropertiesPanel(QWidget):
 # --- window -----------------------------------------------------------------
 
 class DashboardEditor(QMainWindow):
-    """Edits a copy of a dashboard; `applied` hands the result to the analysis view."""
+    """Edits a copy of a library dashboard; `applied` hands the result to the analysis view."""
 
-    applied = Signal(object, object)  # Dashboard, template path or None
+    applied = Signal(object, object)  # Dashboard, library path or None
+    saved = Signal(object)            # library path
 
-    def __init__(self, dashboard: Dashboard, path=None, reserved_keys=(), parent=None):
+    def __init__(self, dashboard: Dashboard, path, library, reserved_keys=(), parent=None):
         super().__init__(parent)
         self.setWindowTitle("Editor de tableros")
         self.resize(1250, 800)
+        self.library = library
         self.reserved_keys = set(reserved_keys)
         self.dashboard = dashboard.copy()
         self.path = Path(path) if path else None
@@ -540,10 +579,9 @@ class DashboardEditor(QMainWindow):
             bar.addAction(a)
             return a
 
-        action("Nuevo", self.new_dashboard, "Ctrl+N")
-        action("Abrir…", self.open_dialog, "Ctrl+O")
-        action("Guardar", self.save, "Ctrl+S")
-        action("Guardar como…", lambda: self.save(ask=True), "Ctrl+Shift+S")
+        action("Guardar", self.save, "Ctrl+S", "Guardar en la biblioteca de tableros")
+        action("Guardar como nuevo…", self.save_as_new, "Ctrl+Shift+S",
+               "Guardar una copia con otro nombre en la biblioteca")
         bar.addSeparator()
         action("Duplicar", self.duplicate_selected, "Ctrl+D")
         action("Eliminar", self.delete_selected, QKeySequence(QKeySequence.Delete).toString())
@@ -677,52 +715,61 @@ class DashboardEditor(QMainWindow):
             return self.save()
         return answer == QMessageBox.Discard
 
-    def new_dashboard(self):
-        if not self._confirm_discard():
-            return
-        self._set_dashboard(Dashboard(), None)
+    def _name_conflict(self) -> bool:
+        other = self.library.find(self.dashboard.name)
+        if other is not None and self.path is None:
+            # A dashboard that came from an analysis file: offer to replace the library copy.
+            answer = QMessageBox.question(
+                self, "Nombre en uso",
+                f"Ya hay un tablero llamado «{self.dashboard.name}» en la biblioteca. ¿Sobrescribirlo?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer == QMessageBox.Yes:
+                self.path = other
+                return False
+            return True
+        if other is not None and other.resolve() != self.path.resolve():
+            QMessageBox.warning(self, "Nombre en uso",
+                                f"Ya hay otro tablero llamado «{self.dashboard.name}» en la biblioteca. "
+                                "Cambia el nombre del tablero.")
+            return True
+        return False
 
-    def open_dialog(self):
-        if not self._confirm_discard():
-            return
-        start = str(self.path.parent) if self.path else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(self, "Abrir plantilla de tablero", start, TEMPLATE_FILTER)
-        if path:
-            try:
-                self._set_dashboard(Dashboard.load(path), path)
-            except (OSError, DashboardError, ValueError, TypeError) as exc:
-                QMessageBox.warning(self, "No se pudo abrir la plantilla", f"{path}:\n{exc}")
+    def save(self) -> bool:
+        """Write to this dashboard's library file (creating one if it has none)."""
+        if not self.dashboard.name.strip():
+            QMessageBox.warning(self, "Guardar tablero", "El tablero necesita un nombre.")
+            return False
+        if not self._confirm_problems("Guardar") or self._name_conflict():
+            return False
+        in_library = self.path is not None and self.path.parent.resolve() == self.library.directory.resolve()
+        try:
+            self.path = self.library.save(self.dashboard, self.path if in_library else None)
+        except OSError as exc:
+            QMessageBox.critical(self, "Error al guardar", f"No se pudo guardar el tablero:\n{exc}")
+            return False
+        self.dirty = False
+        self._update_title()
+        self.statusBar().showMessage(f"Tablero «{self.dashboard.name}» guardado", 5000)
+        self.saved.emit(self.path)
+        return True
 
-    def _set_dashboard(self, dashboard, path):
-        self.dashboard = dashboard
-        self.path = Path(path) if path else None
-        self.name_edit.setText(dashboard.name)
-        self.grid_spin.blockSignals(True)
-        self.grid_spin.setValue(dashboard.grid)
-        self.grid_spin.blockSignals(False)
+    def save_as_new(self) -> bool:
+        name, ok = QInputDialog.getText(self, "Guardar como nuevo tablero", "Nombre del nuevo tablero:",
+                                        text=self.library.unique_name(f"{self.dashboard.name} (copia)"))
+        if not ok or not name.strip():
+            return False
+        try:
+            path = self.library.create(name, self.dashboard)
+        except (LibraryError, OSError) as exc:
+            QMessageBox.warning(self, "Guardar como nuevo tablero", str(exc))
+            return False
+        self.dashboard = self.library.load(path)
+        self.path = path
+        self.name_edit.setText(self.dashboard.name)
         self._load_items()
         self.dirty = False
         self._update_title()
-
-    def save(self, ask=False) -> bool:
-        if not self._confirm_problems("Guardar"):
-            return False
-        path = self.path
-        if ask or path is None:
-            suggested = str(path) if path else str(Path.home() / f"{self.dashboard.name}.json")
-            chosen, _ = QFileDialog.getSaveFileName(self, "Guardar plantilla de tablero", suggested, TEMPLATE_FILTER)
-            if not chosen:
-                return False
-            path = Path(chosen)
-        try:
-            self.dashboard.save(path)
-        except OSError as exc:
-            QMessageBox.critical(self, "Error al guardar", f"No se pudo guardar {path}:\n{exc}")
-            return False
-        self.path = path
-        self.dirty = False
-        self._update_title()
-        self.statusBar().showMessage(f"Plantilla guardada en {path}", 5000)
+        self.saved.emit(path)
         return True
 
     def apply(self):
@@ -733,6 +780,8 @@ class DashboardEditor(QMainWindow):
 
     def closeEvent(self, event):
         if self._confirm_discard():
+            # The scene is destroyed with the window; stop reacting to its last selection change.
+            self.scene.selectionChanged.disconnect(self._on_selection)
             event.accept()
         else:
             event.ignore()

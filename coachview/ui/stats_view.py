@@ -124,8 +124,7 @@ class StatsWindow(QMainWindow):
         else:
             category = self.heat_category.currentData()
             points = stats.locations(events, None if category in (None, ALL) else category)
-            length, width = tabular.pitch_size(dashboard)
-            charts.draw_heatmap(self.heatmap.figure, points, length, width,
+            charts.draw_heatmap(self.heatmap.figure, points, tabular.pitch_spec(dashboard),
                                 "Mapa de calor" + ("" if category in (None, ALL) else f" — {category}"))
         tab.redraw()
 

@@ -53,6 +53,7 @@
           "enum": [
             "event_point",
             "event_duration",
+            "event_toggle",
             "descriptor",
             "pitch",
             "label"
@@ -87,12 +88,12 @@
         "lead_ms": {
           "type": "integer",
           "minimum": 0,
-          "description": "event_duration: tiempo previo a la pulsación."
+          "description": "event_duration: tiempo previo a la pulsación; event_toggle: margen añadido antes del inicio."
         },
         "lag_ms": {
           "type": "integer",
           "minimum": 0,
-          "description": "event_duration: tiempo posterior a la pulsación."
+          "description": "event_duration: tiempo posterior a la pulsación; event_toggle: margen añadido tras el fin."
         },
         "display": {
           "enum": [
@@ -121,12 +122,28 @@
         "length_m": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "pitch: largo real del campo."
+          "description": "pitch: largo entre líneas de marca (rugby) o de gol (fútbol)."
         },
         "width_m": {
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "pitch: ancho real del campo."
+        },
+        "sport": {
+          "enum": [
+            "rugby",
+            "football"
+          ],
+          "description": "pitch: deporte del campo. Si falta se asume fútbol (plantillas antiguas)."
+        },
+        "in_goal_m": {
+          "type": "number",
+          "minimum": 0,
+          "description": "pitch (rugby): profundidad de cada zona de marca."
+        },
+        "group": {
+          "type": "string",
+          "description": "event_toggle: grupo exclusivo; iniciar una grabación cierra las del mismo grupo."
         }
       }
     }

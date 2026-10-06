@@ -13,6 +13,8 @@ from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle, Rectangle
 
+from ..models.pitch import PitchSpec, primitives
+
 POSITIVE = {"éxito", "exito", "acierto", "ganado", "bien", "sí", "si", "success", "ok"}
 NEGATIVE = {"fallo", "error", "perdido", "mal", "no", "failure", "ko"}
 PALETTE = ["#0a84ff", "#ff9500", "#af52de", "#5ac8fa", "#ffcc00", "#ff2d55", "#8e8e93", "#30b0c7", "#a2845e"]
@@ -83,19 +85,30 @@ def draw_pie(fig: Figure, distribution, title):
     ax.axis("equal")
 
 
-def draw_pitch(ax, length=105.0, width=68.0, line="white", grass="#2e7d32"):
-    ax.add_patch(Rectangle((-3, -3), length + 6, width + 6, color=grass, zorder=0))
-    kw = {"fill": False, "edgecolor": line, "linewidth": 1.2, "zorder": 3}
-    ax.add_patch(Rectangle((0, 0), length, width, **kw))
-    ax.plot([length / 2, length / 2], [0, width], color=line, linewidth=1.2, zorder=3)
-    ax.add_patch(Circle((length / 2, width / 2), 9.15, **kw))
-    cy = width / 2
-    for x0, sign in ((0, 1), (length, -1)):
-        ax.add_patch(Rectangle((x0 if sign > 0 else x0 - 16.5, cy - 20.16), 16.5, 40.32, **kw))
-        ax.add_patch(Rectangle((x0 if sign > 0 else x0 - 5.5, cy - 9.16), 5.5, 18.32, **kw))
-        ax.plot([x0 + sign * 11], [cy], marker="o", markersize=2, color=line, zorder=3)
-    ax.set_xlim(-3, length + 3)
-    ax.set_ylim(width + 3, -3)  # y grows downwards, like the tagging pitch
+def draw_pitch(ax, spec: PitchSpec, line="white", grass="#2e7d32"):
+    """Draw the field in meters, origin top-left, y growing downwards."""
+    T, W = spec.total_length, spec.width_m
+    ax.add_patch(Rectangle((-3, -3), T + 6, W + 6, color=grass, zorder=0))
+    for prim in primitives(spec):
+        kind, style = prim[0], prim[-1]
+        if kind == "rect":
+            _, x, y, w, h, _ = prim
+            if style == "fill":
+                ax.add_patch(Rectangle((x, y), w, h, color="#256b29", zorder=1))
+            else:
+                ax.add_patch(Rectangle((x, y), w, h, fill=False, edgecolor=line, linewidth=1.2, zorder=3))
+        elif kind == "line":
+            _, x1, y1, x2, y2, _ = prim
+            ax.plot([x1, x2], [y1, y2], color=line, zorder=3,
+                    linewidth=3 if style == "post" else 1.2, linestyle="--" if style == "dashed" else "-")
+        elif kind == "circle":
+            _, cx, cy, radius, _ = prim
+            ax.add_patch(Circle((cx, cy), radius, fill=False, edgecolor=line, linewidth=1.2, zorder=3))
+        elif kind == "dot":
+            _, x, y, _ = prim
+            ax.plot([x], [y], marker="o", markersize=2, color=line, zorder=3)
+    ax.set_xlim(-3, T + 3)
+    ax.set_ylim(W + 3, -3)  # y grows downwards, like the tagging pitch
     ax.set_aspect("equal")
     ax.set_axis_off()
 
@@ -110,12 +123,13 @@ def density_grid(xs, ys, length, width, sigma_m=5.0, cells_per_m=2):
     return grid / grid.max() if grid.max() > 0 else grid
 
 
-def draw_heatmap(fig: Figure, points, length=105.0, width=68.0, title="Mapa de calor"):
+def draw_heatmap(fig: Figure, points, spec: PitchSpec, title="Mapa de calor"):
     """`points`: normalized (x, y) in 0..1, x along the pitch length, y downwards."""
     fig.clear()
     ax = fig.add_subplot()
     ax.set_title(f"{title} ({len(points)} eventos)", fontweight="bold")
-    draw_pitch(ax, length, width)
+    draw_pitch(ax, spec)
+    length, width = spec.total_length, spec.width_m
     if not points:
         ax.text(length / 2, width / 2, "Sin posiciones registradas", ha="center", va="center",
                 color="white", fontsize=11, zorder=5)
