@@ -98,9 +98,10 @@
         "display": {
           "enum": [
             "buttons",
-            "dropdown"
+            "dropdown",
+            "number"
           ],
-          "description": "descriptor: botones o desplegable."
+          "description": "descriptor: botones, desplegable o número."
         },
         "options": {
           "type": "array",
@@ -144,6 +145,21 @@
         "group": {
           "type": "string",
           "description": "event_toggle: grupo exclusivo; iniciar una grabación cierra las del mismo grupo."
+        },
+        "min_value": {
+          "type": "integer",
+          "description": "descriptor de tipo número: valor mínimo."
+        },
+        "max_value": {
+          "type": "integer",
+          "description": "descriptor de tipo número: valor máximo."
+        },
+        "applies_to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "descriptor / campo: ids de los botones de evento que lo piden; vacío = todos los eventos."
         }
       }
     }

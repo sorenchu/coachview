@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models.event import DURATION, format_time
+from .widgets import ElidedLabel
 
 COLUMNS = ["Inicio", "Categoría", "Duración", "Descriptores", "📍", "✎"]
 
@@ -38,8 +39,9 @@ class EventListWidget(QWidget):
     deleteRequested = Signal(list)        # event ids
     setStartRequested = Signal(str)
     setEndRequested = Signal(str)
-    detailsRequested = Signal(str)        # edit descriptors / position
+    detailsRequested = Signal(list)       # edit descriptors (and position) of these events
     exportRequested = Signal(list)        # event ids to export as an MP4
+    focusRequested = Signal(str)          # show only this event in the player
 
     def __init__(self, manager, parent=None):
         super().__init__(parent)
@@ -73,18 +75,24 @@ class EventListWidget(QWidget):
         play = QPushButton("▶ Reproducir")
         play.setToolTip("Reproducir los eventos seleccionados como clips")
         play.clicked.connect(lambda: self.playRequested.emit(self.selected_ids() or self.visible_ids()))
+        details = QPushButton("Descriptores…")
+        details.setToolTip("Editar, añadir o quitar descriptores de los eventos seleccionados")
+        details.clicked.connect(lambda: self.selected_ids() and self.detailsRequested.emit(self.selected_ids()))
         delete = QPushButton("Eliminar")
         delete.clicked.connect(lambda: self.selected_ids() and self.deleteRequested.emit(self.selected_ids()))
-        for b in (play, delete):
+        for b in (play, details, delete):
             b.setFocusPolicy(Qt.NoFocus)
 
         top = QHBoxLayout()
         top.addWidget(self.filter_edit, 1)
         top.addWidget(self.count_label)
         bottom = QHBoxLayout()
-        bottom.addWidget(QLabel("<small>Doble clic: saltar al evento</small>"))
+        hint = ElidedLabel("Doble clic: ver el evento (los de duración se muestran solos)")
+        hint.setStyleSheet("font-size: 11px; color: #555;")
+        bottom.addWidget(hint, 1)
         bottom.addStretch(1)
         bottom.addWidget(play)
+        bottom.addWidget(details)
         bottom.addWidget(delete)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -168,7 +176,9 @@ class EventListWidget(QWidget):
         if not ids:
             return
         menu = QMenu(self)
-        actions = [("Editar descriptores…", lambda: self.detailsRequested.emit(ids[0]))] if len(ids) == 1 else []
+        actions = [("🎬 Ver solo este evento", lambda: self.focusRequested.emit(ids[0]))] if len(ids) == 1 else []
+        label = "Editar descriptores…" if len(ids) == 1 else f"Editar descriptores de {len(ids)} eventos…"
+        actions.insert(0, (label, lambda: self.detailsRequested.emit(ids)))
         actions += [
             ("▶ Reproducir clip" if len(ids) == 1 else "▶ Reproducir clips", lambda: self.playRequested.emit(ids)),
             ("Ir al evento", lambda: self.eventActivated.emit(ids[0])),

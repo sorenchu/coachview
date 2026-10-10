@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QMimeData, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QMimeData, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -16,9 +16,11 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QGraphicsItem,
     QGraphicsObject,
     QGraphicsScene,
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -49,6 +52,8 @@ from ..models.dashboard import (
     EVENT_DURATION,
     EVENT_TOGGLE,
     LABEL,
+    NO_EVENTS,
+    NUMBER,
     PITCH,
     TYPE_NAMES,
     Dashboard,
@@ -229,7 +234,24 @@ class ElementItem(QGraphicsObject):
         painter.setPen(color)
         title = QRectF(rect.left() + 6, rect.top() + 2, rect.width() - 12, 18)
         painter.drawText(title, Qt.AlignLeft | Qt.AlignVCenter, e.label)
+        if e.applies_to:
+            names = [b.label for b in self.editor.dashboard.event_buttons() if b.id in e.applies_to] or ["ningún evento"]
+            small = QFont()
+            small.setPointSize(7)
+            painter.setFont(small)
+            painter.setPen(QColor("#666"))
+            painter.drawText(title, Qt.AlignRight | Qt.AlignVCenter, "solo: " + ", ".join(names))
+            painter.setFont(font)
         body = QRectF(rect.left() + 4, rect.top() + 22, rect.width() - 8, rect.height() - 26)
+        if e.display == NUMBER:
+            box = QRectF(body.left(), body.top(), min(body.width(), 140), min(24, body.height()))
+            painter.setPen(QPen(QColor("#9a9a9a"), 1))
+            painter.setBrush(QColor("#f4f4f4"))
+            painter.drawRoundedRect(box, 3, 3)
+            painter.setPen(QColor("#444"))
+            painter.drawText(box.adjusted(6, 0, -6, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                             f"Número  {e.min_value} – {e.max_value}  ⇅")
+            return
         if e.display == "dropdown":
             box = QRectF(body.left(), body.top(), body.width(), min(24, body.height()))
             painter.setPen(QPen(QColor("#9a9a9a"), 1))
@@ -341,9 +363,10 @@ class HotkeyEdit(QWidget):
 class PropertiesPanel(QWidget):
     changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, dashboard_provider=None):
         super().__init__(parent)
         self.element = None
+        self.dashboard_provider = dashboard_provider or (lambda: None)
         self.layout_ = QVBoxLayout(self)
         self.title = QLabel()
         self.layout_.addWidget(self.title)
@@ -376,6 +399,7 @@ class PropertiesPanel(QWidget):
             hotkey = HotkeyEdit(element.hotkey)
             hotkey.changed.connect(lambda k: self._set("hotkey", k))
             form.addRow("Tecla:", hotkey)
+            form.addRow(self._asked_descriptors(element))
         if element.type == EVENT_TOGGLE:
             group = QLineEdit(element.group)
             group.setPlaceholderText("Opcional, p. ej. «Posesión»")
@@ -399,10 +423,26 @@ class PropertiesPanel(QWidget):
             display = QComboBox()
             display.addItem("Botones", "buttons")
             display.addItem("Desplegable", "dropdown")
-            display.setCurrentIndex(0 if element.display == "buttons" else 1)
-            display.currentIndexChanged.connect(lambda i: self._set("display", display.itemData(i)))
-            form.addRow("Mostrar como:", display)
-            form.addRow(self._options_editor(element))
+            display.addItem("Número", NUMBER)
+            display.setCurrentIndex(max(0, display.findData(element.display)))
+
+            def change_display(i):
+                self._set("display", display.itemData(i))
+                self.set_element(element)  # number and list descriptors have different settings
+
+            display.currentIndexChanged.connect(change_display)
+            form.addRow("Tipo:", display)
+            if element.display == NUMBER:
+                for attr, label in (("min_value", "Mínimo:"), ("max_value", "Máximo:")):
+                    spin = QSpinBox()
+                    spin.setRange(-999, 999)
+                    spin.setValue(getattr(element, attr))
+                    spin.valueChanged.connect(lambda v, a=attr: self._set(a, v))
+                    form.addRow(label, spin)
+            else:
+                form.addRow(self._options_editor(element))
+        if element.type in (DESCRIPTOR, PITCH):
+            form.addRow(self._asked_in(element))
         if element.type == PITCH:
             sport = QComboBox()
             for key, name in SPORTS.items():
@@ -436,6 +476,62 @@ class PropertiesPanel(QWidget):
             sport.currentIndexChanged.connect(change_sport)
         if element.type == LABEL:
             form.addRow(QLabel("<i>Texto de sección, sin función de etiquetado.</i>"))
+
+    # --- which events ask for which descriptors -----------------------------
+
+    def _asked_in(self, element):
+        """Descriptor/pitch side: every event, or only the ticked ones."""
+        dashboard = self.dashboard_provider()
+        box = QGroupBox("Se pide en")
+        layout = QVBoxLayout(box)
+        events = dashboard.event_buttons() if dashboard else []
+        every = QRadioButton("Todos los eventos")
+        only = QRadioButton("Solo en estos eventos:")
+        every.setChecked(not element.applies_to)
+        only.setChecked(bool(element.applies_to))
+        layout.addWidget(every)
+        layout.addWidget(only)
+        checks = []
+        for event in events:
+            check = QCheckBox(event.label or "(sin nombre)")
+            check.setChecked(event.id in element.applies_to)
+            check.setEnabled(bool(element.applies_to))
+            check.toggled.connect(lambda _on: update())
+            check.setProperty("event_id", event.id)
+            layout.addWidget(check)
+            checks.append(check)
+        if not events:
+            layout.addWidget(QLabel("<i>El tablero aún no tiene eventos.</i>"))
+
+        def update():
+            if every.isChecked():
+                element.applies_to = []
+            else:
+                element.applies_to = [c.property("event_id") for c in checks if c.isChecked()] or [NO_EVENTS]
+            for c in checks:
+                c.setEnabled(only.isChecked())
+            self.changed.emit()
+
+        every.toggled.connect(lambda _on: update())
+        return box
+
+    def _asked_descriptors(self, element):
+        """Event side: tick the descriptors (and pitch) this event asks for."""
+        dashboard = self.dashboard_provider()
+        box = QGroupBox("Descriptores que pide")
+        layout = QVBoxLayout(box)
+        items = (dashboard.descriptors() + ([dashboard.pitch()] if dashboard.pitch() else [])) if dashboard else []
+        for item in items:
+            name = item.label + (" (campo)" if item.type == PITCH else "")
+            check = QCheckBox(name)
+            check.setChecked(Dashboard.applies(item, element))
+            check.setToolTip("Sin marcar: este evento no lo pide" if item.applies_to
+                             else "Ahora se pide en todos los eventos")
+            check.toggled.connect(lambda on, d=item: (dashboard.set_applies(d, element.id, on), self.changed.emit()))
+            layout.addWidget(check)
+        if not items:
+            layout.addWidget(QLabel("<i>El tablero aún no tiene descriptores.</i>"))
+        return box
 
     def _set(self, attr, value):
         setattr(self.element, attr, value)
@@ -552,7 +648,7 @@ class DashboardEditor(QMainWindow):
         pl.addWidget(QLabel("Nombre del tablero:"))
         pl.addWidget(self.name_edit)
 
-        self.properties = PropertiesPanel()
+        self.properties = PropertiesPanel(dashboard_provider=lambda: self.dashboard)
         self.properties.changed.connect(self._on_properties_changed)
 
         splitter = QSplitter()
@@ -608,6 +704,16 @@ class DashboardEditor(QMainWindow):
         for element in self.dashboard.elements:
             self._add_item(element)
         self.properties.set_element(None)
+        QTimer.singleShot(0, self._scroll_to_origin)
+
+    def _scroll_to_origin(self):
+        """Start at the top-left corner (Qt centres a scene larger than the view by default)."""
+        for bar in (self.view.horizontalScrollBar(), self.view.verticalScrollBar()):
+            bar.setValue(bar.minimum())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._scroll_to_origin)
 
     def _add_item(self, element):
         item = ElementItem(element, self)
@@ -641,6 +747,9 @@ class DashboardEditor(QMainWindow):
             self.scene.removeItem(self.items.pop(element.id))
             self.dashboard.elements.remove(element)
             self.mark_dirty()
+        self.dashboard.clean_applies_to()
+        for item in self.items.values():
+            item.update()
 
     def duplicate_selected(self):
         grid = self.dashboard.grid
@@ -666,7 +775,10 @@ class DashboardEditor(QMainWindow):
         item.update()
 
     def _on_selection(self):
-        selected = self.selected_elements()
+        try:
+            selected = self.selected_elements()
+        except RuntimeError:
+            return  # the scene is being destroyed with the window
         self.properties.set_element(selected[0] if len(selected) == 1 else None)
 
     def _on_properties_changed(self):
@@ -739,6 +851,7 @@ class DashboardEditor(QMainWindow):
         if not self.dashboard.name.strip():
             QMessageBox.warning(self, "Guardar tablero", "El tablero necesita un nombre.")
             return False
+        self.dashboard.clean_applies_to()
         if not self._confirm_problems("Guardar") or self._name_conflict():
             return False
         in_library = self.path is not None and self.path.parent.resolve() == self.library.directory.resolve()
@@ -773,6 +886,7 @@ class DashboardEditor(QMainWindow):
         return True
 
     def apply(self):
+        self.dashboard.clean_applies_to()
         if not self._confirm_problems("Usar el tablero"):
             return
         self.applied.emit(self.dashboard.copy(), self.path)

@@ -10,11 +10,19 @@ import math
 from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor
 
-from .annotations import Style, TextAnnotation, create_shape
+from .annotations import Style, TextAnnotation, create_shape, create_track
 
 MIN_SIZE = 3  # in units; smaller drags are treated as accidental clicks
 CLOSE_DISTANCE = 12  # screen pixels to the first vertex that closes a polygon
 CALIBRATION_STYLE = Style(color=QColor("#ffcc00"), width=3, dashed=True)
+
+TOOL_NAMES = {
+    "select": "Seleccionar", "pen": "Lápiz", "line": "Línea", "arrow": "Flecha", "curve": "Curva",
+    "curve_arrow": "Flecha curva", "rect": "Rectángulo", "ellipse": "Elipse", "polygon": "Polígono",
+    "spotlight": "Foco", "spotlight_polygon": "Foco libre", "text": "Texto", "calibrate": "Calibrar",
+    "distance": "Distancia", "angle": "Ángulo", "area": "Área", "track": "Seguir jugador",
+    "track_spotlight": "Foco que sigue",
+}
 
 TOOL_LABELS = {
     "freehand": "Lápiz", "line": "Línea", "arrow": "Flecha", "curve": "Curva",
@@ -38,6 +46,15 @@ def square_corner(start: QPointF, end: QPointF) -> QPointF:
 
 class Tool:
     cursor = Qt.CrossCursor
+    help = ""  # one-line instructions shown over the video
+
+    def hint(self) -> str:
+        """What to do next (may depend on how far the drawing has got)."""
+        return self.help
+
+    def busy(self) -> bool:
+        """A drawing is in progress (so clicks belong to it)."""
+        return self.item is not None
 
     def __init__(self, view):
         self.view = view
@@ -84,9 +101,12 @@ class Tool:
 class SelectTool(Tool):
     """Selection is handled by QGraphicsView itself (rubber band + movable items)."""
     cursor = Qt.ArrowCursor
+    help = ("Clic en un dibujo para seleccionarlo y arrástralo para moverlo · cuadrados: mover puntos · "
+            "● naranja: curvar · ● azul: girar · Supr: borrar")
 
 
 class PenTool(Tool):
+    help = "Arrastra para dibujar a mano alzada"
     def press(self, pos, modifiers):
         self._new("freehand", [pos])
         return True
@@ -115,6 +135,12 @@ class SegmentTool(Tool):
     def __init__(self, view, kind):
         super().__init__(view)
         self.kind = kind
+
+    def hint(self):
+        if self.kind == "distance":
+            return "Arrastra de un punto a otro para medir la distancia · Mayús: ángulos de 15°"
+        return ("Arrastra desde el inicio hasta el final · Mayús: ángulos de 15° · "
+                "luego, con el ● naranja, puedes curvarla")
 
     def press(self, pos, modifiers):
         self._origin = pos
@@ -146,6 +172,9 @@ class SegmentTool(Tool):
 class CalibrateTool(SegmentTool):
     """Drag along a known distance, then type its real length."""
 
+    def hint(self):
+        return "Arrastra a lo largo de una distancia conocida (p. ej. de la línea de 22 a la de 10) y escribe los metros"
+
     def __init__(self, view):
         super().__init__(view, "line")
 
@@ -163,6 +192,11 @@ class CalibrateTool(SegmentTool):
 
 class CurveTool(Tool):
     """Drag to set the end points, then move the mouse to bend and click to finish."""
+
+    def hint(self):
+        if self._bending:
+            return "Mueve el ratón para curvar y haz clic para terminar"
+        return "Arrastra desde el inicio hasta el final de la curva"
 
     def __init__(self, view, kind):
         super().__init__(view)
@@ -215,6 +249,11 @@ class BoxTool(Tool):
         super().__init__(view)
         self.kind = kind
 
+    def hint(self):
+        if self.kind == "spotlight":
+            return "Arrastra sobre la zona a iluminar; el resto se oscurece · Mayús: círculo"
+        return "Arrastra para dibujar · Mayús: " + ("cuadrado" if self.kind == "rect" else "círculo")
+
     def press(self, pos, modifiers):
         self._origin = pos
         self._new(self.kind, [pos, pos])
@@ -239,6 +278,33 @@ class BoxTool(Tool):
             rect = QRectF(a, b).normalized()
             self.item.set_points([rect.topLeft(), rect.bottomRight()])
             self._commit()
+        return True
+
+
+class TrackTool(BoxTool):
+    """Drag a circle around a player; it is then followed automatically."""
+
+    def hint(self):
+        return ("Arrastra un círculo alrededor del jugador: lo seguirá al reproducir · "
+                "clic derecho sobre él para terminar o corregir")
+
+    def __init__(self, view, kind):
+        super().__init__(view, "ellipse")
+        self.track_kind = kind
+
+    def release(self, pos, modifiers):
+        if self.item is None:
+            return False
+        a, b = self.item.points()
+        self.cancel()  # drop the preview ellipse
+        if self._too_small(a, b):
+            return True
+        rect = QRectF(a, b).normalized()
+        v = self.view
+        track = create_track(self.track_kind, rect.width() / 2, rect.height() / 2, v.style, v.unit,
+                             v.current_frame(), rect.center())
+        v.scene().addItem(track)
+        v.commit_new(track, "Seguir jugador")
         return True
 
 
@@ -302,6 +368,12 @@ class ClickPointsTool(Tool):
 class AngleTool(ClickPointsTool):
     """Click one end, the vertex and the other end."""
 
+    def hint(self):
+        steps = ["Clic en el extremo de la primera línea", "Clic en el vértice del ángulo",
+                 "Clic en el extremo de la segunda línea"]
+        text = f"Paso {len(self._points) + 1} de 3: {steps[min(len(self._points), 2)]}"
+        return text + (" · Esc: cancelar" if self._points else "")
+
     def __init__(self, view):
         super().__init__(view, "angle")
 
@@ -325,6 +397,15 @@ class AngleTool(ClickPointsTool):
 class PolygonTool(ClickPointsTool):
     """Click to add vertices; double-click, Enter, right-click or clicking the first
     vertex closes it. Backspace removes the last vertex, Escape cancels."""
+
+    def hint(self):
+        n = len(self._points)
+        if n == 0:
+            what = {"area": "del área", "spotlight_polygon": "de la zona a iluminar"}.get(self.kind, "del polígono")
+            return f"Clic para colocar el primer vértice {what}"
+        if n < 3:
+            return f"Vértice {n + 1}: haz clic donde va · Retroceso: quitar el último · Esc: cancelar"
+        return "Clic: otro vértice · Doble clic, Intro o clic en el primero: cerrar · Retroceso: quitar el último"
 
     def press(self, pos, modifiers):
         if self.item is not None and len(self._points) >= 3 and self._near_first(pos):
@@ -363,6 +444,10 @@ class PolygonTool(ClickPointsTool):
 
 class TextTool(Tool):
     cursor = Qt.IBeamCursor
+    help = "Clic donde quieras escribir · doble clic sobre un texto para editarlo · Esc: terminar"
+
+    def busy(self):
+        return False
 
     def press(self, pos, modifiers):
         hit = self.view.annotation_at(pos)
@@ -397,4 +482,6 @@ def make_tools(view) -> dict:
         "distance": SegmentTool(view, "distance"),
         "angle": AngleTool(view),
         "area": PolygonTool(view, "area"),
+        "track": TrackTool(view, "track"),
+        "track_spotlight": TrackTool(view, "track_spotlight"),
     }

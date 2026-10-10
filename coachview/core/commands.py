@@ -129,3 +129,38 @@ class CalibrationCommand(QUndoCommand):
 
     def undo(self):
         self.view.apply_calibration(self.old_value)
+
+
+class TrackEditCommand(_Command):
+    """Change of a player track (end, correction, re-tracking); `frame` is where it happened."""
+
+    def __init__(self, view, item, old_state, new_state, text, frame):
+        super().__init__(text, frame, applied=False)
+        self.view = view
+        self.item = item
+        self.old_state = old_state
+        self.new_state = new_state
+
+    def _redo(self):
+        self.item.set_state(self.new_state)
+        self.view.track_state_changed(self.item)
+
+    def undo(self):
+        self.item.set_state(self.old_state)
+        self.view.track_state_changed(self.item)
+
+
+class GeometryCommand(_Command):
+    """Vertices moved or a line bent with the selection handles (already applied while dragging)."""
+
+    def __init__(self, item, old_geometry, new_geometry, text="Editar forma"):
+        super().__init__(text, item.frame, applied=True)
+        self.item = item
+        self.old = old_geometry
+        self.new = new_geometry
+
+    def _redo(self):
+        self.item.set_geometry(self.new)
+
+    def undo(self):
+        self.item.set_geometry(self.old)

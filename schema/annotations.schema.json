@@ -148,6 +148,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "Tamaño de texto en px, referido a un vídeo de 720 px de alto."
+        },
+        "hold_ms": {
+          "type": "integer",
+          "minimum": -1,
+          "description": "Tiempo en pantalla tras su fotograma, en ms: 0 = solo su fotograma, -1 = hasta ocultarlo. Si falta, 0."
         }
       }
     },
@@ -206,7 +211,9 @@
             "text",
             "distance",
             "angle",
-            "area"
+            "area",
+            "track",
+            "track_spotlight"
           ]
         },
         "points": {
@@ -214,7 +221,7 @@
           "items": {
             "$ref": "#/$defs/point"
           },
-          "description": "Puntos de control antes de `transform`. freehand/line/arrow/polygon/spotlight_polygon/area: vértices en orden; curve/curve_arrow: [inicio, control cuadrático, fin]; rect/ellipse/spotlight: [esquina superior izquierda, esquina inferior derecha]; distance: [extremo A, extremo B]; angle: [extremo A, vértice, extremo C]; text: vacío (el texto se sitúa en transform.position)."
+          "description": "Puntos de control antes de `transform`. freehand/line/arrow/polygon/spotlight_polygon/area: vértices en orden; curve/curve_arrow: [inicio, control cuadrático, fin]; rect/ellipse/spotlight: [esquina superior izquierda, esquina inferior derecha]; distance: [extremo A, extremo B]; angle: [extremo A, vértice, extremo C]; text: vacío (el texto se sitúa en transform.position). track/track_spotlight: [esquina superior izquierda, esquina inferior derecha] de la elipse centrada en (0, 0); su posición en cada fotograma está en attributes.positions."
         },
         "transform": {
           "$ref": "#/$defs/transform"
@@ -252,6 +259,54 @@
                 "px²",
                 "°"
               ]
+            },
+            "start_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "track: primer instante en que se muestra."
+            },
+            "end_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "track: último instante (null = abierto)."
+            },
+            "status": {
+              "enum": [
+                "idle",
+                "lost",
+                "ended"
+              ],
+              "description": "track: idle = puede seguir ampliándose, lost = se perdió al jugador, ended = terminado."
+            },
+            "positions": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "description": "track: [instante_ms, x, y] del centro del jugador en píxeles del vídeo; entre posiciones se interpola."
+            },
+            "keyframes_ms": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "description": "track: instantes colocados o corregidos a mano."
             }
           }
         }

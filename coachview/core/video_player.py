@@ -17,6 +17,7 @@ class VideoPlayer(QObject):
     errorOccurred = Signal(str)
     clipStarted = Signal(int)        # index in the current playlist
     playlistFinished = Signal()
+    focusChanged = Signal(object)    # (start_ms, end_ms) while showing only one event, else None
 
     def __init__(self, video_output, parent=None):
         super().__init__(parent)
@@ -28,6 +29,8 @@ class VideoPlayer(QObject):
         self.path = None
         self._clips = []
         self._clip_index = -1
+        self._focus = None       # (start_ms, end_ms): playback restricted to one event
+        self.loop_focus = False
 
         self.player.positionChanged.connect(self._on_position)
         self.player.durationChanged.connect(lambda d: self.durationChanged.emit(int(d)))
@@ -40,6 +43,7 @@ class VideoPlayer(QObject):
 
     def open(self, path):
         self.stop_clips()
+        self.clear_focus()
         self.fps = DEFAULT_FPS
         self.path = Path(path).resolve()
         self.player.setSource(QUrl.fromLocalFile(str(self.path)))
@@ -68,8 +72,11 @@ class VideoPlayer(QObject):
         return self.player.duration()
 
     def play(self):
-        if self.has_media():
-            self.player.play()
+        if not self.has_media():
+            return
+        if self._focus and self.position() >= self._focus[1] - self.frame_ms:
+            self.set_position(self._focus[0])  # at the end of the event: play it again
+        self.player.play()
 
     def pause(self):
         self.player.pause()
@@ -79,11 +86,47 @@ class VideoPlayer(QObject):
             return
         self.pause() if self.is_playing() else self.play()
 
+    # --- sound ----------------------------------------------------------------
+
+    def set_volume(self, volume: float):
+        """0.0 – 1.0"""
+        self.audio.setVolume(min(1.0, max(0.0, volume)))
+
+    def volume(self) -> float:
+        return self.audio.volume()
+
+    def set_muted(self, muted: bool):
+        self.audio.setMuted(muted)
+
+    def is_muted(self) -> bool:
+        return self.audio.isMuted()
+
     def set_rate(self, rate: float):
         self.player.setPlaybackRate(rate)
 
     def set_position(self, ms: int):
+        if self._focus:
+            ms = min(max(ms, self._focus[0]), self._focus[1])
         self.player.setPosition(max(0, int(ms)))
+
+    # --- showing only one event ----------------------------------------------
+
+    def focus(self, start_ms: int, end_ms: int):
+        """Restrict playback, seeking and frame stepping to [start_ms, end_ms]."""
+        self.stop_clips()
+        if self.is_playing():
+            self.pause()
+        self._focus = (int(start_ms), int(max(end_ms, start_ms + self.frame_ms)))
+        self.set_position(start_ms)
+        self.focusChanged.emit(self._focus)
+
+    def clear_focus(self):
+        if self._focus is not None:
+            self._focus = None
+            self.focusChanged.emit(None)
+
+    def focus_range(self):
+        return self._focus
 
     def seek(self, ms: int, pause=True):
         """User-initiated jump: leaves any playlist."""
@@ -121,6 +164,7 @@ class VideoPlayer(QObject):
 
     def play_clips(self, clips, start_index=0):
         """Play `clips` [(start_ms, end_ms), ...] back to back."""
+        self.clear_focus()
         self._clips = [(int(s), int(e)) for s, e in clips]
         if not self._clips or not self.has_media():
             self._clips = []
@@ -141,6 +185,11 @@ class VideoPlayer(QObject):
         self.clipStarted.emit(index)
 
     def _on_position(self, position):
+        if self._focus and self.is_playing() and position >= self._focus[1]:
+            if self.loop_focus:
+                self.set_position(self._focus[0])
+            else:
+                self.pause()
         if self._clips:
             start, end = self._clips[self._clip_index]
             if position < start - SEEK_TOLERANCE_MS or position > end + SEEK_TOLERANCE_MS:

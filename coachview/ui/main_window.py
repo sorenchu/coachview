@@ -1,47 +1,61 @@
 """Analysis window: video + drawing overlay, tagging dashboard, event list,
 event matrix, clip playlist and statistics."""
 
+import json
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QShortcut, QUndoStack
+from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QUndoStack
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDockWidget,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSlider,
     QStyle,
+    QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core import project_io
 from ..core.drawing_canvas import VideoOverlayView
-from ..core.annotations import Style
+from ..core.annotations import Style, TrackMixin
 from ..core.event_manager import EventManager
 from ..core.library import DashboardLibrary, LibraryError, VideoLibrary
 from ..core.settings import AppSettings
+from ..core.tracking import TrackManager
 from ..core.video_player import VideoPlayer
 from ..models.dashboard import EVENT_TOGGLE, DashboardError, default_dashboard
-from ..models.event import POINT, format_time
+from ..core.snapshot import compose, video_frame
+from ..models.event import DURATION, POINT, format_time
 from .dashboard_editor import DashboardEditor
 from .dashboard_manager import DashboardManager
-from .dashboard_panel import DashboardPanel
+from .dashboard_panel import DashboardPanel, FittingScrollArea
 from .descriptor_dialog import DescriptorDialog, needs_dialog
+from .descriptor_manager import DescriptorManager
+from .drawing_list import DrawingListWidget
 from .event_list import EventListWidget
+from .image_export_dialog import EVENT_FRAMES, ImageExportDialog
 from .matrix_view import MatrixWidget
 from .playlist_view import PlaylistWidget
 from .settings_dialog import SPEEDS, SettingsDialog
 from .stats_view import StatsWindow
-from .toolbars import StyleToolBar, ToolsToolBar, reserved_keys
+from .timeline import TimelineSlider
+from .toolbars import StyleToolBar, ToolsToolBar, reserved_keys, style_from_settings, style_to_settings
 from .video_library import VideoLibraryDialog
+from .dock_title import DockTitleBar
+from .video_window import VideoWindow
+from .widgets import ElidedLabel
 
 VIDEO_FILTER = "Vídeos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v);;Todos los archivos (*)"
 ANALYSIS_FILTER = "Análisis CoachView (*.json);;Todos los archivos (*)"
@@ -68,24 +82,72 @@ class DrawingSource:
         return {player.frame_time(f): f for f in self.window.view.annotated_frames()}
 
     def times(self) -> list[int]:
-        return sorted(self._frames())
+        """Timestamps of the frames that have static drawings (tracks excluded)."""
+        view = self.window.view
+        player = self.window.player
+        return sorted({player.frame_time(f) for f in view.annotated_frames()
+                       if any(not isinstance(i, TrackMixin) for i in view.annotations(f))})
 
-    def render(self, time_ms):
-        return self.window.view.render_overlay(self._frames()[time_ms])
+    def render(self, time_ms, tracks=True):
+        """Everything visible at that moment (drawings by their duration, and tracks)."""
+        frame = self.window.player.frame_at(time_ms)
+        return self.window.view.render_overlay(frame, drawings=True, tracks=tracks)
+
+    def groups(self) -> list:
+        """[(timestamp_ms, duration_ms, frame, items)]: drawings made on the same frame with the
+        same on-screen duration (0 = that frame only, -1 = until hidden)."""
+        view, player = self.window.view, self.window.player
+        grouped = {}
+        for frame in view.annotated_frames():
+            for item in view.annotations(frame):
+                if not isinstance(item, TrackMixin):
+                    grouped.setdefault((frame, item.style().hold_ms), []).append(item)
+        return [(player.frame_time(f), hold, f, items) for (f, hold), items in sorted(grouped.items())]
+
+    def render_items(self, frame, items):
+        return self.window.view.render_overlay(frame, drawings=True, tracks=False, only=items)
+
+    # moving highlights (player tracks)
+    @property
+    def fps(self) -> float:
+        return self.window.player.fps
+
+    def frame_time(self, frame) -> int:
+        return self.window.player.frame_time(frame)
+
+    def track_frames(self, start_ms, end_ms) -> list[int]:
+        """Frames in [start_ms, end_ms] where at least one player track is shown."""
+        player = self.window.player
+        first, last = player.frame_at(start_ms), player.frame_at(end_ms)
+        frames = set()
+        for track in self.window.view.tracks():
+            frames.update(range(max(first, track.start_frame), min(last, track.last_frame()) + 1))
+        return sorted(frames)
+
+    def track_count(self, clips) -> int:
+        """Tracks shown somewhere inside the clips."""
+        frame_at = self.window.player.frame_at
+        return sum(1 for t in self.window.view.tracks()
+                   if any(t.start_frame <= frame_at(e) and t.last_frame() >= frame_at(s) for s, e in clips))
+
+    def render_tracks(self, frame):
+        return self.window.view.render_overlay(frame, drawings=False, tracks=True)
 
 
 class MainWindow(QMainWindow):
     def __init__(self, settings: QSettings | None = None):
         super().__init__()
         self.setWindowTitle("CoachView")
-        self.resize(1500, 920)
+        self._initial_geometry_pending = True
         self.app_settings = AppSettings(settings, self)
+        self._migrate_settings()
         self._open_libraries()
 
         self.undo_stack = QUndoStack(self)
         self.view = VideoOverlayView(undo_stack=self.undo_stack)
         self.player = VideoPlayer(self.view.video_item, self)
         self.events = EventManager(self.undo_stack, self)
+        self.tracker = TrackManager(self.view, self.player, self.app_settings, self)
 
         self.analysis_path = None
         self._sidecar_pending = False
@@ -110,6 +172,8 @@ class MainWindow(QMainWindow):
 
         self.set_dashboard(self.dashboard, self.dashboard_path, mark_dirty=False)
         self._apply_settings()
+        self.set_volume(self.app_settings.get("volume"))
+        self.set_muted(self.app_settings.get("muted"))
         self._on_state_changed(self.player.player.playbackState())
         self._set_media_enabled(False)
         self._update_calibration_label()
@@ -127,7 +191,7 @@ class MainWindow(QMainWindow):
         self.next_frame_btn.setToolTip("Fotograma siguiente (→)")
         self.next_frame_btn.clicked.connect(lambda: self.player.step_frames(1))
 
-        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider = TimelineSlider()
         self.seek_slider.setRange(0, 0)
         self.seek_slider.sliderPressed.connect(self._on_seek_pressed)
         self.seek_slider.sliderReleased.connect(self._on_seek_released)
@@ -139,15 +203,22 @@ class MainWindow(QMainWindow):
         for speed in SPEEDS:
             self.speed_combo.addItem(f"{speed:g}x", speed)
         self.speed_combo.setCurrentIndex(SPEEDS.index(1.0))
+        self.speed_combo.setToolTip("Velocidad de reproducción")
         self.speed_combo.currentIndexChanged.connect(lambda i: self.player.set_rate(self.speed_combo.itemData(i)))
 
         self.play_mode_combo = QComboBox()
-        self.play_mode_combo.addItem("Ocultar dibujos al reproducir", HIDE_ON_PLAY)
-        self.play_mode_combo.addItem("Congelar dibujos al reproducir", FREEZE_ON_PLAY)
-        self.play_mode_combo.setToolTip("Qué hacer con los dibujos del fotograma pausado al reanudar")
-        self.mode_label = QLabel()
-        self.calibration_label = QLabel()
-        self.recording_label = QLabel()
+        self.play_mode_combo.addItem("Dibujos: duran lo indicado", HIDE_ON_PLAY)
+        self.play_mode_combo.addItem("Dibujos: mantener los del fotograma pausado", FREEZE_ON_PLAY)
+        self.play_mode_combo.setToolTip("Al reproducir: cada dibujo dura lo indicado, o se mantienen los dibujos "
+                                        "del fotograma en el que pausaste")
+        self.play_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.play_mode_combo.setMinimumContentsLength(16)
+        # Informative labels shorten with "…" so they never force the window wider than the screen.
+        self.mode_label = ElidedLabel()
+        self.calibration_label = ElidedLabel()
+        self.tracking_label = ElidedLabel()
+        self.tracking_label.setStyleSheet("color: #0a84ff; font-weight: bold;")
+        self.recording_label = ElidedLabel()
         self.recording_label.setStyleSheet("color: #c62828; font-weight: bold;")
 
         # Keep keyboard focus off the controls so Space/arrows/hotkeys always reach the shortcuts.
@@ -160,37 +231,84 @@ class MainWindow(QMainWindow):
             transport.addWidget(w)
         transport.addWidget(self.seek_slider, 1)
         transport.addWidget(self.time_label)
-        transport.addWidget(QLabel("Velocidad:"))
         transport.addWidget(self.speed_combo)
+        transport.addSpacing(8)
+        self.mute_btn = QToolButton()
+        self.mute_btn.setCheckable(True)
+        self.mute_btn.setAutoRaise(True)
+        self.mute_btn.toggled.connect(self.set_muted)
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setFixedWidth(90)
+        self.volume_slider.valueChanged.connect(lambda v: self.set_volume(v / 100))
+        for w in (self.mute_btn, self.volume_slider):
+            w.setFocusPolicy(Qt.NoFocus)
+        transport.addWidget(self.mute_btn)
+        transport.addWidget(self.volume_slider)
+        self.detach_btn = QToolButton()
+        self.detach_btn.setAutoRaise(True)
+        self.detach_btn.setText("⧉")
+        self.detach_btn.setToolTip("Vídeo en ventana aparte (Ctrl+Shift+V) · F11: pantalla completa")
+        self.detach_btn.setFocusPolicy(Qt.NoFocus)
+        self.detach_btn.clicked.connect(self.toggle_video_window)
+        transport.addWidget(self.detach_btn)
 
         info = QHBoxLayout()
-        info.addWidget(self.mode_label)
+        info.addWidget(self.mode_label, 3)
         info.addWidget(self.frame_label)
-        info.addSpacing(16)
-        info.addWidget(self.calibration_label)
-        info.addSpacing(16)
-        info.addWidget(self.recording_label)
-        info.addStretch(1)
+        info.addSpacing(12)
+        info.addWidget(self.calibration_label, 2)
+        info.addWidget(self.recording_label, 2)
+        info.addWidget(self.tracking_label, 2)
         info.addWidget(self.play_mode_combo)
 
-        layout = QVBoxLayout()
+        # The video panel can live here or in its own window (second monitor).
+        self.video_panel = QWidget()
+        layout = QVBoxLayout(self.video_panel)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.addWidget(self.view, 1)
+        layout.addWidget(self._build_focus_bar())
         layout.addLayout(transport)
         layout.addLayout(info)
+
+        self.video_placeholder = QWidget()
+        placeholder = QVBoxLayout(self.video_placeholder)
+        note = QLabel("El vídeo está en una ventana aparte.")
+        note.setAlignment(Qt.AlignCenter)
+        note.setStyleSheet("font-size: 15px; color: #666;")
+        back = QPushButton("⇲ Traer el vídeo a esta ventana")
+        back.clicked.connect(self.attach_video)
+        placeholder.addStretch(1)
+        placeholder.addWidget(note)
+        placeholder.addWidget(back, 0, Qt.AlignCenter)
+        placeholder.addStretch(1)
+        self.video_placeholder.hide()
+
         central = QWidget()
-        central.setLayout(layout)
+        self.central_layout = QVBoxLayout(central)
+        self.central_layout.setContentsMargins(0, 0, 0, 0)
+        self.central_layout.addWidget(self.video_panel)
+        self.central_layout.addWidget(self.video_placeholder)
         self.setCentralWidget(central)
+        self.video_window = None
 
     def _build_toolbars(self):
         self.tools_bar = ToolsToolBar(self)
+        self.tools_bar.setObjectName("tools")
         self.tools_bar.toolChanged.connect(self.view.set_tool)
         self.tools_bar.set_tool(self.view.tool_name())
         self.addToolBar(Qt.LeftToolBarArea, self.tools_bar)
 
-        self.style_bar = StyleToolBar(self.view.style, self)
-        self.style_bar.styleFieldChanged.connect(self.view.set_style_field)
+        self.style_bar = StyleToolBar(self.view.style, self._load_json_setting("drawing_presets"), self)
+        self.style_bar.styleFieldsChanged.connect(self.view.set_style_fields)
+        self.style_bar.presetsChanged.connect(lambda presets: self._save_json_setting("drawing_presets", presets))
+        self.style_bar.setObjectName("style")
         self.addToolBar(Qt.TopToolBarArea, self.style_bar)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.edit_bar = QToolBar("Edición", self)
+        self.edit_bar.setObjectName("edit")
+        self.addToolBar(Qt.TopToolBarArea, self.edit_bar)
+        self.addToolBar(Qt.TopToolBarArea, self.style_bar.presets_bar)
 
         self.undo_action = QAction("↶ Deshacer", self)
         self.undo_action.setShortcut(QKeySequence.Undo)
@@ -202,11 +320,22 @@ class MainWindow(QMainWindow):
         self.delete_action.setShortcut(QKeySequence.Delete)
         self.delete_action.setToolTip("Eliminar los dibujos o eventos seleccionados (Supr)")
         self.delete_action.triggered.connect(self.delete_selection)
-        self.clear_frame_action = QAction("Borrar fotograma", self)
-        self.clear_frame_action.setToolTip("Eliminar todos los dibujos de este fotograma")
+        self.clear_frame_action = QAction("Borrar dibujos visibles", self)
+        self.clear_frame_action.setToolTip("Eliminar todos los dibujos que se ven en este momento")
         self.clear_frame_action.triggered.connect(self.view.clear_current_frame)
+        self.end_track_action = QAction("⏹ Terminar aquí", self)
+        self.end_track_action.setToolTip("Lo seleccionado deja de verse después de este fotograma "
+                                         "(dibujos y jugadores seguidos)")
+        self.end_track_action.triggered.connect(self.end_selection_here)
+        self.retrack_action = QAction("↻ Seguir desde aquí", self)
+        self.retrack_action.setToolTip("Volver a seguir al jugador seleccionado desde este fotograma "
+                                       "(también: arrastra el círculo a su sitio)")
+        self.retrack_action.triggered.connect(lambda: [self.view.retrack_from_here(t) for t in self.view.selected_tracks()])
         for action in (self.undo_action, self.redo_action, self.delete_action, self.clear_frame_action):
-            self.style_bar.addAction(action)
+            self.edit_bar.addAction(action)
+        self.edit_bar.addSeparator()
+        self.edit_bar.addAction(self.end_track_action)
+        self.edit_bar.addAction(self.retrack_action)
         self.undo_stack.canUndoChanged.connect(self.undo_action.setEnabled)
         self.undo_stack.canRedoChanged.connect(self.redo_action.setEnabled)
         self.undo_action.setEnabled(False)
@@ -216,18 +345,22 @@ class MainWindow(QMainWindow):
         dock = QDockWidget(title, self)
         dock.setObjectName(name)
         dock.setWidget(widget)
+        dock.setTitleBarWidget(DockTitleBar(dock))
         self.addDockWidget(area, dock)
         return dock
 
     def _build_docks(self):
         self.panel = DashboardPanel()
-        scroll = QScrollArea()
-        scroll.setWidget(self.panel)
-        scroll.setWidgetResizable(False)
-        self.dashboard_dock = self._dock("Tablero", scroll, Qt.RightDockWidgetArea, "dashboard")
+        self.dashboard_scroll = FittingScrollArea(self.panel)
+        self.dashboard_scroll.set_fit_enabled(self.app_settings.get("dashboard_fit"))
+        self.dashboard_dock = self._dock("Tablero", self.dashboard_scroll, Qt.RightDockWidgetArea, "dashboard")
 
         self.event_list = EventListWidget(self.events)
         self.events_dock = self._dock("Eventos", self.event_list, Qt.RightDockWidgetArea, "events")
+        self.drawing_list = DrawingListWidget(self.view, self.events, self.player.frame_time)
+        self.drawings_dock = self._dock("Dibujos", self.drawing_list, Qt.RightDockWidgetArea, "drawings")
+        self.tabifyDockWidget(self.events_dock, self.drawings_dock)
+        self.events_dock.raise_()
 
         self.matrix = MatrixWidget(self.events, lambda: self.dashboard)
         self.matrix_dock = self._dock("Matriz de eventos", self.matrix, Qt.BottomDockWidgetArea, "matrix")
@@ -254,6 +387,9 @@ class MainWindow(QMainWindow):
         self.import_action = action("&Importar análisis…", self.import_dialog, "Ctrl+I")
         quit_action = action("&Salir", self.close, QKeySequence.Quit)
         settings_action = action("&Preferencias…", self.open_settings, "Ctrl+,")
+        self.save_image_action = action("Guardar &imagen con los dibujos (PNG)…", self.save_image, "Ctrl+Shift+P")
+        self.exit_focus_action = action("Volver al vídeo completo", self.exit_focus)
+        self.exit_focus_action.setEnabled(False)
         self.clear_calibration_action = action("Quitar calibración", lambda: self.view.set_calibration(None))
 
         menu = self.menuBar().addMenu("&Archivo")
@@ -262,6 +398,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         for a in (self.save_action, self.save_as_action, self.import_action):
             menu.addAction(a)
+        menu.addAction(self.save_image_action)
         menu.addSeparator()
         menu.addAction(settings_action)
         menu.addSeparator()
@@ -284,21 +421,50 @@ class MainWindow(QMainWindow):
 
         menu = self.menuBar().addMenu("A&nálisis")
         menu.addAction(action("&Estadísticas e informes…", self.open_stats, "Ctrl+G"))
+        menu.addAction(action("&Descriptores usados…", self.open_descriptor_manager))
         menu.addSeparator()
         menu.addAction(action("Exportar informe &PDF…", lambda: self.stats().export_pdf()))
         menu.addAction(action("Exportar eventos &CSV…", lambda: self.stats().export_csv()))
         menu.addAction(action("Exportar informe E&xcel…", lambda: self.stats().export_excel()))
 
         menu = self.menuBar().addMenu("&Ver")
-        for dock in (self.dashboard_dock, self.events_dock, self.matrix_dock, self.playlist_dock):
+        self.fit_dashboard_action = action("Ajustar el tablero al panel", self._toggle_dashboard_fit)
+        self.fit_dashboard_action.setCheckable(True)
+        self.fit_dashboard_action.setChecked(self.app_settings.get("dashboard_fit"))
+        self.fit_dashboard_action.setToolTip("Escala el tablero al tamaño de su panel (si no, se ve a su tamaño original)")
+        menu.addAction(self.fit_dashboard_action)
+        self.video_window_action = action("Vídeo en ventana aparte", self.toggle_video_window, "Ctrl+Shift+V")
+        self.video_window_action.setCheckable(True)
+        menu.addAction(self.video_window_action)
+        menu.addAction(action("Pantalla completa", self.toggle_fullscreen))
+        menu.addAction(action("Acoplar todos los paneles", self.dock_all_panels))
+        menu.addSeparator()
+        menu.addAction(self.exit_focus_action)
+        menu.addSeparator()
+        for dock in (self.dashboard_dock, self.events_dock, self.drawings_dock, self.matrix_dock, self.playlist_dock):
             menu.addAction(dock.toggleViewAction())
 
+    def _key_action(self, key, callback, text=""):
+        """Keyboard-only action; being a QAction it can also be added to the video window."""
+        action = QAction(text or str(key), self)
+        action.setShortcut(QKeySequence(key))
+        # triggered() passes a "checked" flag; callbacks (e.g. lambdas with default args) must not get it.
+        action.triggered.connect(lambda _checked=False: callback())
+        self.addAction(action)
+        if self.video_window is not None:
+            self.video_window.addAction(action)
+        return action
+
     def _build_shortcuts(self):
-        QShortcut(Qt.Key_Space, self, self.player.toggle)
-        QShortcut(Qt.Key_Left, self, lambda: self.player.step_frames(-1))
-        QShortcut(Qt.Key_Right, self, lambda: self.player.step_frames(1))
-        QShortcut(QKeySequence("Shift+Left"), self, lambda: self.seek_relative(-1))
-        QShortcut(QKeySequence("Shift+Right"), self, lambda: self.seek_relative(1))
+        self._key_action(Qt.Key_Space, self.player.toggle)
+        self._key_action(Qt.Key_Left, lambda: self.player.step_frames(-1))
+        self._key_action(Qt.Key_Right, lambda: self.player.step_frames(1))
+        self._key_action("Ctrl+Up", lambda: self.set_volume(self.player.volume() + 0.1))
+        self._key_action("Ctrl+Down", lambda: self.set_volume(self.player.volume() - 0.1))
+        self._key_action("Ctrl+M", lambda: self.set_muted(not self.player.is_muted()))
+        self._key_action("Shift+Left", lambda: self.seek_relative(-1))
+        self._key_action("Shift+Right", lambda: self.seek_relative(1))
+        self._key_action("F11", self.toggle_fullscreen, "Pantalla completa")
 
     def _connect(self):
         p = self.player
@@ -311,8 +477,20 @@ class MainWindow(QMainWindow):
         p.playlistFinished.connect(lambda: self.statusBar().showMessage("Fin de la lista de reproducción", 4000))
 
         self.view.annotationsChanged.connect(self._on_annotations_changed)
+        # Player tracks follow every displayed frame (the sink may emit from the render thread;
+        # a bound method on this QObject makes the call queued onto the GUI thread).
+        self.view.video_item.videoSink().videoFrameChanged.connect(self._on_video_frame)
+        self.tracker.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
+        self.tracker.activityChanged.connect(self._update_tracking_label)
         self.view.frameRequested.connect(self.player.go_to_frame)
-        self.view.selectionStyleChanged.connect(self.style_bar.show_style)
+        self.view.styleTargetChanged.connect(self.style_bar.show_target)
+        self.view.toolStylesChanged.connect(self._save_tool_styles)
+        self.view.drawRequested.connect(self._pause_to_draw)
+        self.view.toolRequested.connect(self._select_tool)
+        self.view.frame_ms_provider = lambda: self.player.frame_ms
+        self.view.event_end_provider = self._event_end_at
+        self.view.annotationsChanged.connect(self._update_timeline_markers)
+        self.events.eventsChanged.connect(self._update_timeline_markers)
         self.view.calibrationChanged.connect(self._update_calibration_label)
         self.view.scene().selectionChanged.connect(self._update_edit_actions)
         self.undo_stack.cleanChanged.connect(self._update_title)
@@ -320,7 +498,8 @@ class MainWindow(QMainWindow):
         self.panel.eventRequested.connect(self.tag)
         self.panel.cancelRecordingRequested.connect(self.events.cancel_recording)
         self.events.recordingChanged.connect(self._show_recordings)
-        self.event_list.detailsRequested.connect(self.edit_event_details)
+        self.event_list.detailsRequested.connect(self.edit_events_details)
+        self.drawing_list.editRequested.connect(self.go_to_drawing)
         self.event_list.exportRequested.connect(self.export_events)
         self.panel.qualifierChosen.connect(self._on_qualifier)
         self.panel.locationChosen.connect(self._on_location)
@@ -328,7 +507,9 @@ class MainWindow(QMainWindow):
         self.events.eventTagged.connect(self.event_list.select_event)
         self.events.eventsChanged.connect(self._show_selected_event)
         self.event_list.eventSelected.connect(self._on_event_selected)
-        self.event_list.eventActivated.connect(self.jump_to_event)
+        self.event_list.eventActivated.connect(self.activate_event)
+        self.event_list.focusRequested.connect(self.focus_event)
+        self.player.focusChanged.connect(self._on_focus_changed)
         self.event_list.playRequested.connect(lambda ids: self.show_playlist("Selección de eventos", ids, play=True))
         self.event_list.deleteRequested.connect(self.events.remove)
         self.event_list.setStartRequested.connect(lambda i: self._set_event_bound(i, start=True))
@@ -341,6 +522,15 @@ class MainWindow(QMainWindow):
         self.playlist.after_spin.valueChanged.connect(lambda _: self._mark_extra_dirty())
 
     # --- dashboard ----------------------------------------------------------
+
+    def _migrate_settings(self):
+        """One-off changes of defaults for settings that older versions saved."""
+        q = self.app_settings.qsettings
+        if not q.value("migrations/pause_on_tag_default", False, bool):
+            # Pausing when an event button is pressed became the default behaviour.
+            self.app_settings.set("pause_on_tag", True)
+            q.setValue("migrations/pause_on_tag_default", True)
+            q.sync()
 
     def _initial_dashboard(self):
         """Default dashboard from the settings, else the library's rugby one, else the built-in."""
@@ -374,9 +564,12 @@ class MainWindow(QMainWindow):
             self._mark_extra_dirty()
 
     def _rebuild_hotkeys(self):
-        for shortcut in self._hotkeys:
-            shortcut.setEnabled(False)
-            shortcut.deleteLater()
+        for action in self._hotkeys:
+            action.setEnabled(False)
+            self.removeAction(action)
+            if self.video_window is not None:
+                self.video_window.removeAction(action)
+            action.deleteLater()
         self._hotkeys = []
         reserved = reserved_keys()
         skipped = []
@@ -384,9 +577,7 @@ class MainWindow(QMainWindow):
             if key in reserved or key.startswith(("Ctrl+", "Alt+")):
                 skipped.append(f"{key} ({description})")
                 continue
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.activated.connect(callback)
-            self._hotkeys.append(shortcut)
+            self._hotkeys.append(self._key_action(key, callback, description))
         if skipped:
             self.statusBar().showMessage("Teclas del tablero ignoradas por estar reservadas: " + ", ".join(skipped), 10000)
 
@@ -486,9 +677,11 @@ class MainWindow(QMainWindow):
         if self.app_settings.data_dir != self._data_dir:
             self._open_libraries()
         self.videos.ffmpeg_path = get("ffmpeg_path")
-        style = Style(color=QColor(get("draw_color")), width=get("draw_width"), font_size=get("draw_font_size"))
-        self.view.style = style
-        self.style_bar.show_style(style)
+        self.view.default_style = Style(color=QColor(get("draw_color")), width=get("draw_width"),
+                                        font_size=get("draw_font_size"), hold_ms=get("draw_hold_ms"))
+        stored = self._load_json_setting("tool_styles") or {}
+        self.view.set_tool_styles({tool: style_from_settings(data, self.view.default_style)
+                                   for tool, data in stored.items()})
         self.play_mode_combo.setCurrentIndex(FREEZE_ON_PLAY if get("freeze_drawings") else HIDE_ON_PLAY)
         if not self.player.has_media():
             self._apply_default_speed()
@@ -518,6 +711,140 @@ class MainWindow(QMainWindow):
         dialog = VideoLibraryDialog(self.videos, lambda: self.player.path, self)
         dialog.openRequested.connect(self.open_file)
         dialog.exec()
+
+    # --- window size and sound -----------------------------------------------
+
+    def showEvent(self, event):
+        if self._initial_geometry_pending:
+            self._initial_geometry_pending = False
+            self._restore_geometry()
+        super().showEvent(event)
+
+    def _restore_geometry(self):
+        """Last size/position/layout if saved; otherwise fit the screen (maximized on small screens)."""
+        if self.app_settings.get("video_detached"):
+            QTimer.singleShot(0, self.detach_video)
+        geometry = self.app_settings.get("window_geometry")
+        state = self.app_settings.get("window_state")
+        if geometry and self.restoreGeometry(QByteArray.fromBase64(geometry.encode())):
+            if state:
+                self.restoreState(QByteArray.fromBase64(state.encode()))
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        if available is None:
+            self.resize(1500, 920)
+            return
+        width, height = min(1500, available.width()), min(920, available.height())
+        self.resize(width, height)
+        self.move(available.left() + (available.width() - width) // 2, available.top() + (available.height() - height) // 2)
+        if available.width() < 1500 or available.height() < 920:
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    # --- video in its own window ------------------------------------------------
+
+    def toggle_video_window(self):
+        self.attach_video() if self.video_window is not None else self.detach_video()
+
+    def detach_video(self):
+        """Move the video (with its controls) to a separate window, e.g. on another monitor."""
+        if self.video_window is not None:
+            return
+        window = VideoWindow(f"CoachView — vídeo{' · ' + self.player.path.name if self.player.path else ''}")
+        self.central_layout.removeWidget(self.video_panel)
+        window.set_panel(self.video_panel)
+        # Every keyboard shortcut of this window must also work while the video window has the focus.
+        window.addActions(self._window_actions())
+        window.closed.connect(lambda: self.attach_video(from_close=True))
+        geometry = self.app_settings.get("video_window_geometry")
+        if not (geometry and window.restoreGeometry(QByteArray.fromBase64(geometry.encode()))):
+            window.resize(1280, 760)
+        self.video_window = window
+        self.video_placeholder.show()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        self._update_video_window_controls()
+
+    def attach_video(self, from_close=False):
+        window = self.video_window
+        if window is None:
+            return
+        self._save_video_window_geometry()
+        self.video_window = None
+        panel = window.take_panel()
+        for action in window.actions():
+            window.removeAction(action)
+        if not from_close:
+            window.close_quietly()
+        window.deleteLater()
+        self.video_placeholder.hide()
+        self.central_layout.insertWidget(0, panel)
+        panel.show()
+        self._update_video_window_controls()
+        self.activateWindow()
+
+    def _save_video_window_geometry(self):
+        if self.video_window is not None:
+            self.app_settings.update({"video_window_geometry": bytes(self.video_window.saveGeometry().toBase64()).decode()})
+
+    def _window_actions(self):
+        """Actions with shortcuts that belong to this window (not to the editor or other windows)."""
+        result = []
+        for action in self.findChildren(QAction):
+            parent = action.parent()
+            if action.shortcuts() and isinstance(parent, QWidget) and parent.window() is self:
+                result.append(action)
+        return result
+
+    def _update_video_window_controls(self):
+        detached = self.video_window is not None
+        self.video_window_action.setChecked(detached)
+        self.detach_btn.setText("⇲" if detached else "⧉")
+        self.detach_btn.setToolTip("Traer el vídeo a la ventana principal" if detached
+                                   else "Vídeo en ventana aparte (Ctrl+Shift+V) · F11: pantalla completa")
+
+    def _toggle_dashboard_fit(self):
+        enabled = self.fit_dashboard_action.isChecked()
+        self.app_settings.update({"dashboard_fit": enabled})
+        self.dashboard_scroll.set_fit_enabled(enabled)
+
+    def toggle_fullscreen(self):
+        """F11: full screen for the window that shows the video."""
+        window = self.video_window or self
+        window.showNormal() if window.isFullScreen() else window.showFullScreen()
+
+    def dock_all_panels(self):
+        for dock in self.findChildren(QDockWidget):
+            dock.setFloating(False)
+            dock.show()
+
+    def set_volume(self, volume: float):
+        volume = round(min(1.0, max(0.0, volume)), 2)
+        self.player.set_volume(volume)
+        if volume > 0 and self.player.is_muted():
+            self.set_muted(False)
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(round(volume * 100))
+        self.volume_slider.blockSignals(False)
+        self._update_sound_controls()
+        self.app_settings.set("volume", volume)
+
+    def set_muted(self, muted: bool):
+        self.player.set_muted(muted)
+        self.mute_btn.blockSignals(True)
+        self.mute_btn.setChecked(muted)
+        self.mute_btn.blockSignals(False)
+        self._update_sound_controls()
+        self.app_settings.set("muted", muted)
+
+    def _update_sound_controls(self):
+        muted = self.player.is_muted() or self.player.volume() == 0
+        self.mute_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaVolumeMuted if muted else QStyle.SP_MediaVolume))
+        percent = round(self.player.volume() * 100)
+        state = "silenciado" if self.player.is_muted() else f"volumen {percent} %"
+        self.mute_btn.setToolTip(f"Sonido: {state} · clic o Ctrl+M para silenciar")
+        self.volume_slider.setToolTip(f"Volumen {percent} % · Ctrl+↑ / Ctrl+↓")
 
     def restore_session(self):
         """Reopen the last video if the user asked for it."""
@@ -565,21 +892,87 @@ class MainWindow(QMainWindow):
             self.undo_stack.endMacro()
 
     def _ask_descriptors(self, event):
-        if self.app_settings.get("ask_descriptors") and needs_dialog(self.dashboard):
+        if self.app_settings.get("ask_descriptors") and needs_dialog(self.dashboard, event):
             self.edit_event_details(event.id)
 
     def edit_event_details(self, event_id):
-        """Descriptor pop-up for an event (also reachable from the event list)."""
-        event = self.events.event(event_id)
-        if event is None:
+        self.edit_events_details([event_id])
+
+    def edit_events_details(self, event_ids):
+        """Edit, add or remove descriptors of one or several events (one undo step)."""
+        events = [e for e in (self.events.event(i) for i in event_ids) if e is not None]
+        if not events:
             return
-        others = [e.location for e in self.events.events() if e.location and e.id != event_id]
-        dialog = DescriptorDialog(self.dashboard, event, self.app_settings.get("descriptor_autoclose"), others, self)
+        ids = {e.id for e in events}
+        others = [e.location for e in self.events.events() if e.location and e.id not in ids]
+        dialog = DescriptorDialog(self.dashboard, events, self.app_settings.get("descriptor_autoclose"), others,
+                                  self.events.qualifier_usage(), self)
         accepted = dialog.exec()
-        if dialog.auto_close.isChecked() != self.app_settings.get("descriptor_autoclose"):
+        if dialog.single and dialog.auto_close.isChecked() != self.app_settings.get("descriptor_autoclose"):
             self.app_settings.update({"descriptor_autoclose": dialog.auto_close.isChecked()})
         if accepted:
-            self.events.set_details(event_id, dialog.qualifiers, dialog.location)
+            locations = {events[0].id: dialog.location} if dialog.single else None
+            text = (f"Descriptores de «{events[0].category}»" if dialog.single
+                    else f"Descriptores de {len(events)} eventos")
+            changed = self.events.update_qualifiers(dialog.result_qualifiers(), text, locations)
+            if not dialog.single:
+                self.statusBar().showMessage(f"Descriptores actualizados en {changed} eventos", 5000)
+
+    def open_descriptor_manager(self):
+        dialog = DescriptorManager(self.events, lambda: self.dashboard, self)
+        dialog.dashboardRenamed.connect(self._rename_in_dashboard)
+        dialog.exec()
+
+    def _rename_in_dashboard(self, name, value, new_name, new_value):
+        """Keep the dashboard in step with a rename done in the events."""
+        dashboard = self.dashboard.copy()
+        changed = False
+        for element in dashboard.descriptors():
+            if element.label != name:
+                continue
+            if value is None:
+                element.label = new_name
+                changed = True
+            else:
+                for option in element.options:
+                    if option.label == value:
+                        option.label = new_value
+                        changed = True
+                if changed and len({o.label for o in element.options}) < len(element.options):
+                    # merged into an existing option: drop the duplicate
+                    seen, unique = set(), []
+                    for option in element.options:
+                        if option.label not in seen:
+                            seen.add(option.label)
+                            unique.append(option)
+                    element.options = unique
+        if not changed:
+            return
+        self.set_dashboard(dashboard, self.dashboard_path)
+        if self.dashboard_path is not None:
+            try:
+                self.dashboards.save(dashboard, self.dashboard_path)
+            except OSError as exc:
+                QMessageBox.warning(self, "Tablero", f"No se pudo guardar el tablero: {exc}")
+
+    def _on_video_frame(self, frame):
+        start_us = frame.startTime()
+        position = start_us // 1000 if start_us >= 0 else self.player.position()
+        if not self.player.is_playing():
+            return  # paused: everything follows the position's frame (set_current_frame)
+        index = self.player.frame_at(position)
+        self.view.update_tracks(index)
+        self.tracker.on_frame(index)
+
+    def _update_tracking_label(self):
+        active = self.tracker.active()
+        if not active:
+            self.tracking_label.setText("")
+            return
+        # How far the slowest running track has been computed, so the user knows how far playback can go.
+        ready = min(self.player.frame_time(t.last_known_frame()) for t in active)
+        noun = "jugador" if len(active) == 1 else "jugadores"
+        self.tracking_label.setText(f"⦿ Siguiendo {len(active)} {noun}… calculado hasta {format_time(ready)}")
 
     def _show_recordings(self):
         recordings = self.events.recordings()
@@ -612,6 +1005,147 @@ class MainWindow(QMainWindow):
     def _on_location(self, x, y):
         if self.selected_event_id:
             self.events.set_location(self.selected_event_id, (round(x, 4), round(y, 4)))
+
+    def activate_event(self, event_id):
+        """Double-click in the event list: events with a duration are shown on their own."""
+        event = self.events.event(event_id)
+        if event is not None and event.kind == DURATION:
+            self.focus_event(event_id)
+        else:
+            self.jump_to_event(event_id)
+
+    def focus_event(self, event_id):
+        """Show only this event: the timeline, seeking and playback stay inside it."""
+        event = self.events.event(event_id)
+        if event is None or not self.player.has_media():
+            return
+        if event.kind == DURATION:
+            start, end = event.start_ms, event.end_ms
+        else:
+            start, end = self.events.clip_range(event)
+        self.focused_event_id = event_id
+        self.player.focus(start, end)
+
+    def exit_focus(self):
+        self.player.clear_focus()
+
+    def _build_focus_bar(self):
+        bar = QFrame()
+        bar.setStyleSheet("QFrame#focus { background: #1c3d6e; border-radius: 6px; }"
+                          "QFrame#focus QLabel, QFrame#focus QCheckBox { color: white; }")
+        bar.setObjectName("focus")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(8, 4, 8, 4)
+        self.focus_label = ElidedLabel()
+        self.focus_loop = QCheckBox("Repetir")
+        self.focus_loop.toggled.connect(lambda on: setattr(self.player, "loop_focus", on))
+        save_image = QPushButton("📷 Imagen…")
+        save_image.setToolTip("Guardar imagen (PNG) con los dibujos")
+        save_image.clicked.connect(self.save_image)
+        save_clip = QPushButton("💾 Clip…")
+        save_clip.setToolTip("Exportar este evento a MP4 incluyendo los dibujos")
+        save_clip.clicked.connect(lambda: self.focused_event_id and self.export_events([self.focused_event_id]))
+        back = QPushButton("✕ Vídeo completo")
+        back.setToolTip("Volver al vídeo completo")
+        back.clicked.connect(self.exit_focus)
+        row.addWidget(self.focus_label, 1)
+        for w in (self.focus_loop, save_image, save_clip, back):
+            w.setFocusPolicy(Qt.NoFocus)
+            row.addWidget(w)
+        bar.hide()
+        self.focus_bar = bar
+        self.focused_event_id = None
+        return bar
+
+    def _on_focus_changed(self, focus):
+        if focus:
+            event = self.events.event(self.focused_event_id)
+            name = event.category if event else "Evento"
+            self.focus_label.setText(f"🎬 Viendo solo «{name}»: {format_time(focus[0])} → {format_time(focus[1])}"
+                                     f"  ({(focus[1] - focus[0]) / 1000:.1f} s)")
+            self.seek_slider.setRange(focus[0], focus[1])
+            self.focus_bar.show()
+        else:
+            self.focused_event_id = None
+            self.seek_slider.setRange(0, self.player.duration())
+            self.focus_bar.hide()
+        self.exit_focus_action.setEnabled(bool(focus))
+        self._on_position_changed(self.player.position())
+
+    # --- PNG images -----------------------------------------------------------
+
+    def _image_event(self):
+        """Event whose drawings can be saved together: the one being shown, else the selected one."""
+        return self.events.event(self.focused_event_id or self.selected_event_id or "")
+
+    def save_image(self):
+        if not self.player.has_media():
+            return
+        if self.player.is_playing():
+            self.player.pause()
+        frame = self.player.frame_at(self.player.position())
+        event = self._image_event()
+        event_frames = []
+        if event is not None:
+            start, end = self.events.clip_range(event)
+            event_frames = [f for f in self.view.annotated_frames()
+                            if start <= self.player.frame_time(f) <= end]
+        stem = self.player.path.stem
+        dialog = ImageExportDialog(self.player.path.parent, f"{stem} - {format_time(self.player.frame_time(frame)).replace(':', '-')}",
+                                   event.category if event else None, len(event_frames), self)
+        if not dialog.exec():
+            return
+        options = dialog.values()
+        frames = event_frames if options["scope"] == EVENT_FRAMES else [frame]
+        saved, failed = [], []
+        for f in frames:
+            if options["scope"] == EVENT_FRAMES:
+                name = f"{stem} - {event.category} - {format_time(self.player.frame_time(f)).replace(':', '-')}.png"
+                target = Path(options["target"]) / name
+            else:
+                target = Path(options["target"])
+            image = self.view.render_overlay(f)
+            if options["with_video"]:
+                base = None
+                if f == frame:
+                    # The frame on screen is exactly what the user drew on.
+                    shown = self.view.video_item.videoSink().videoFrame()
+                    base = shown.toImage() if shown.isValid() else None
+                    base = None if base is None or base.isNull() else base
+                if base is None:
+                    base = video_frame(self.player.path, self.player.frame_time(f), self.app_settings.get("ffmpeg_path"))
+                if base is None:
+                    failed.append(f"{target.name}: no se pudo leer el fotograma (¿falta ffmpeg?)")
+                    continue
+                image = compose(base, image)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if image.save(str(target), "PNG"):
+                saved.append(str(target))
+            else:
+                failed.append(f"{target}: no se pudo escribir el archivo")
+        if failed:
+            QMessageBox.warning(self, "Guardar imagen", "\n".join(failed))
+        if saved:
+            where = saved[0] if len(saved) == 1 else f"{len(saved)} imágenes en {Path(saved[0]).parent}"
+            self.statusBar().showMessage(f"Guardado: {where}", 8000)
+
+    def go_to_drawing(self, item):
+        """Show a drawing for editing: pause on its frame and select it."""
+        if not self.view.is_registered(item) or not self.player.has_media():
+            return
+        ms = self.player.frame_time(item.frame)
+        focus = self.player.focus_range()
+        if focus and not focus[0] <= ms <= focus[1]:
+            self.exit_focus()  # the drawing is outside the event being shown
+        self.player.seek(ms)
+        self._on_state_changed(QMediaPlayer.PausedState)
+        self.view.set_current_frame(item.frame)
+        self._select_tool("select")
+        self.view.scene().clearSelection()
+        item.setSelected(True)
+        (self.video_window or self).activateWindow()
+        self.statusBar().showMessage(f"{item.kind_label()} en {format_time(ms)}: muévelo, cambia su estilo "
+                                     "o pulsa Supr para borrarlo", 6000)
 
     def jump_to_event(self, event_id):
         event = self.events.event(event_id)
@@ -646,6 +1180,8 @@ class MainWindow(QMainWindow):
     def delete_selection(self):
         if self.event_list.has_focus() and self.event_list.selected_ids():
             self.events.remove(self.event_list.selected_ids())
+        elif self.drawing_list.has_focus() and self.drawing_list.selected_drawings():
+            self.drawing_list.delete_selected()
         else:
             self.view.delete_selected()
 
@@ -678,6 +1214,7 @@ class MainWindow(QMainWindow):
     def open_file(self, path: str):
         if not self.confirm_discard():
             return
+        self.tracker.stop_all()
         self.view.clear_all()
         self.events.clear()
         self.events.point_before_ms = self.app_settings.get("point_before_ms")
@@ -713,18 +1250,25 @@ class MainWindow(QMainWindow):
         # Pausing enters drawing mode; playing leaves it.
         self.view.set_drawing_enabled(not playing and self.player.has_media())
         if playing:
-            self.view.set_overlay_visible(self.play_mode_combo.currentData() == FREEZE_ON_PLAY)
+            freeze = self.play_mode_combo.currentData() == FREEZE_ON_PLAY
+            self.view.set_freeze(self.view.current_frame() if freeze else None)
         else:
+            self.view.set_freeze(None)
             self.view.set_current_frame(self.player.frame_at(self.player.position()))
-            self.view.set_overlay_visible(True)
-        self.mode_label.setText("✏️ Modo dibujo" if self.view.drawing_enabled()
-                                else "▶ Reproduciendo" if playing else "")
+        self.mode_label.setText("✏️ Modo dibujo: haz clic en el vídeo para dibujar" if self.view.drawing_enabled()
+                                else "▶ Reproduciendo · clic en el vídeo para pausar y dibujar"
+                                if playing else "")
         self._update_edit_actions()
 
     def _on_position_changed(self, position: int):
         if not self._seeking:
             self.seek_slider.setValue(position)
-        self.time_label.setText(f"{format_ms(position)} / {format_ms(self.player.duration())}")
+        focus = self.player.focus_range()
+        if focus:
+            self.time_label.setText(f"{format_ms(position - focus[0])} / {format_ms(focus[1] - focus[0])}"
+                                    f"  ({format_ms(position)})")
+        else:
+            self.time_label.setText(f"{format_ms(position)} / {format_ms(self.player.duration())}")
         frame = self.player.frame_at(position)
         self.frame_label.setText(f"Fotograma {frame}")
         if self.events.recordings():
@@ -735,7 +1279,8 @@ class MainWindow(QMainWindow):
             self.view.set_current_frame(frame)
 
     def _on_duration_changed(self, duration: int):
-        self.seek_slider.setRange(0, duration)
+        if not self.player.focus_range():
+            self.seek_slider.setRange(0, duration)
         self.seek_slider.setPageStep(max(1000, duration // 20))
         self.time_label.setText(f"{format_ms(self.player.position())} / {format_ms(duration)}")
         self.events.video_duration_ms = duration
@@ -767,11 +1312,14 @@ class MainWindow(QMainWindow):
             if not chosen:
                 return False
             path = Path(chosen)
-            if path.resolve().parent == self.dashboards.directory.resolve():
+            if self._in_dashboard_library(path):
                 QMessageBox.warning(self, "Guardar análisis",
                                     "Esa carpeta es la biblioteca de tableros. Guarda el análisis en otra "
                                     "carpeta (por defecto, junto al vídeo).")
                 return False
+        if self._in_dashboard_library(path):
+            # Never overwrite a dashboard template with an analysis: fall back to the file next to the video.
+            path = project_io.sidecar_path(self.player.path)
         document = project_io.export_document(self.view, self.player.path, self.player.fps,
                                               self.player.duration(), self.events, self.dashboard)
         try:
@@ -787,6 +1335,9 @@ class MainWindow(QMainWindow):
             f"Análisis guardado: {len(document['events'])} eventos y {len(document['annotations'])} dibujos "
             f"en {path}", 6000)
         return True
+
+    def _in_dashboard_library(self, path) -> bool:
+        return Path(path).resolve().parent == self.dashboards.directory.resolve()
 
     def import_dialog(self):
         if self.player.path is None or not self.confirm_discard():
@@ -812,14 +1363,14 @@ class MainWindow(QMainWindow):
         self.events.replace_all(events)
         dashboard = project_io.dashboard_from_document(document)
         if dashboard is not None:
-            path = self.dashboards.find(dashboard.name)
-            if path is not None:
-                library_copy = self.dashboards.load(path)
+            library_path = self.dashboards.find(dashboard.name)
+            if library_path is not None:
+                library_copy = self.dashboards.load(library_path)
                 if {e.id for e in dashboard.elements} <= {e.id for e in library_copy.elements}:
                     dashboard = library_copy  # same dashboard, possibly extended since: use the library version
                 else:
-                    path = None  # diverged: keep the analysis' own copy
-            self.set_dashboard(dashboard, path, mark_dirty=False)
+                    library_path = None  # diverged: keep the analysis' own copy
+            self.set_dashboard(dashboard, library_path, mark_dirty=False)
         self.analysis_path = Path(path)
         self.undo_stack.clear()
         self._extra_dirty = False
@@ -856,6 +1407,16 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         if self.confirm_discard():
+            self.app_settings.update({
+                "window_geometry": bytes(self.saveGeometry().toBase64()).decode(),
+                "window_state": bytes(self.saveState().toBase64()).decode(),
+                "video_detached": self.video_window is not None,
+            })
+            if self.video_window is not None:
+                self._save_video_window_geometry()
+                self.video_window.close_quietly()
+            self.tracker.stop_all()
+            self.tracker.wait_all()
             event.accept()
         else:
             event.ignore()
@@ -876,7 +1437,57 @@ class MainWindow(QMainWindow):
                                        else "📏 Sin calibrar (medidas en px)")
         self.clear_calibration_action.setEnabled(bool(mpp))
 
+    # --- drawing helpers ------------------------------------------------------
+
+    def _pause_to_draw(self):
+        """Clicking the video while it plays pauses it so the click can draw."""
+        if self.player.has_media() and self.player.is_playing():
+            self.player.pause()
+            self._on_state_changed(QMediaPlayer.PausedState)
+
+    def _select_tool(self, tool):
+        self.tools_bar.set_tool(tool)
+        self.view.set_tool(tool)
+
+    def end_selection_here(self):
+        for track in self.view.selected_tracks():
+            self.view.finish_track_here(track)
+        self.view.hide_from_here()
+
+    def _event_end_at(self, ms):
+        """End of the event shown/selected, or of a duration event containing `ms`."""
+        for event_id in (self.focused_event_id, self.selected_event_id):
+            event = self.events.event(event_id) if event_id else None
+            if event is not None:
+                start, end = self.events.clip_range(event)
+                if start <= ms <= end:
+                    return end
+        containing = [e for e in self.events.events() if e.kind == DURATION and e.start_ms <= ms <= e.end_ms]
+        return min((e.end_ms for e in containing), default=None)
+
+    def _update_timeline_markers(self):
+        drawings = sorted({self.player.frame_time(f) for f in self.view.annotated_frames()})
+        events = [(e.start_ms, max(e.end_ms, e.start_ms + 300), e.color) for e in self.events.events()]
+        self.seek_slider.set_markers(drawings, events)
+
+    def _load_json_setting(self, key):
+        raw = self.app_settings.get(key)
+        try:
+            return json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            return None
+
+    def _save_json_setting(self, key, value):
+        self.app_settings.update({key: json.dumps(value, ensure_ascii=False)})
+
+    def _save_tool_styles(self):
+        self._save_json_setting("tool_styles", {tool: style_to_settings(style)
+                                                for tool, style in self.view.tool_styles().items()})
+
     def _update_edit_actions(self):
         editing = self.view.drawing_enabled()
         self.delete_action.setEnabled(bool(self.view.selected_annotations()) or bool(self.event_list.selected_ids()))
         self.clear_frame_action.setEnabled(editing and self.view.current_frame_has_drawings())
+        has_track = editing and bool(self.view.selected_tracks())
+        self.end_track_action.setEnabled(editing and bool(self.view.selected_annotations()))
+        self.retrack_action.setEnabled(has_track)

@@ -92,6 +92,9 @@ class Segment:
     overlays: list = field(default_factory=list)   # [(png path, from_ms, to_ms)]
     freeze_ms: int = 0
     image: str | None = None
+    # Moving overlay (player tracks): image sequence pattern, its frame rate and
+    # its start relative to the segment start.
+    sequence: tuple | None = None                  # (pattern, fps, offset_ms)
 
     @property
     def duration_ms(self) -> int:
@@ -156,6 +159,12 @@ def build_segments_command(src, segments, output, audio, ffmpeg="ffmpeg", crf=20
                           "-i", str(src))
             graph.append(f"[{k}:v:0]setpts=PTS-STARTPTS[f{i}]")
             current = f"f{i}"
+            if seg.sequence:
+                pattern, fps, offset_ms = seg.sequence
+                m = add_input("-framerate", f"{fps:.6f}", "-start_number", "0", "-i", str(pattern))
+                graph.append(f"[{m}:v]setpts=PTS-STARTPTS+{offset_ms / 1000:.3f}/TB[s{i}]")
+                graph.append(f"[{current}][s{i}]overlay=0:0:eof_action=pass[q{i}]")
+                current = f"q{i}"
             for n, (png, from_ms, to_ms) in enumerate(seg.overlays):
                 m = add_input("-i", str(png))
                 graph.append(f"[{current}][{m}:v]overlay=0:0:eof_action=repeat:"

@@ -1,4 +1,14 @@
-"""Pop-up to fill an event's descriptors (and pitch position) right after tagging it."""
+"""Descriptor editor for one or several events.
+
+* Dashboard descriptors appear as their buttons / dropdowns (with hotkeys). Dropdowns
+  accept new values typed in, and every descriptor has a ✕ to remove it.
+* Only the descriptors this kind of event asks for are shown (set in the dashboard editor).
+* "Otros descriptores" lists values the event has for descriptors it does not ask for
+  (e.g. from older analyses) so they can be edited or removed; new ones are not added here.
+* With several events, a descriptor whose values differ shows "(varios valores)" and is
+  left untouched unless you change it.
+* After tagging, this same dialog pops up (Enter saves, Esc skips).
+"""
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -12,81 +22,124 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from ..models.event import DURATION, format_time
-from .dashboard_panel import NO_VALUE, button_style
+from ..models.dashboard import NUMBER
+from .dashboard_panel import NO_VALUE, button_style, number_spin, set_spin_value, spin_value
 from .pitch import PitchWidget
 
 AUTO_CLOSE_DELAY_MS = 250  # leave the last choice visible for a moment
+MIXED = object()           # the selected events have different values
+MIXED_TEXT = "(varios valores)"
 
 
-def needs_dialog(dashboard) -> bool:
-    return bool(dashboard.descriptors()) or dashboard.pitch() is not None
+def needs_dialog(dashboard, event=None) -> bool:
+    """Whether there is anything to ask for this event (its descriptors or the pitch)."""
+    if event is None:
+        return bool(dashboard.descriptors()) or dashboard.pitch() is not None
+    return bool(dashboard.descriptors_for(event)) or dashboard.pitch_for(event) is not None
+
+
+def common_values(events) -> dict:
+    """{name: value | MIXED} for every descriptor used by any of the events."""
+    names = {name for e in events for name in e.qualifiers}
+    result = {}
+    for name in names:
+        values = {e.qualifiers.get(name) for e in events}
+        result[name] = values.pop() if len(values) == 1 else MIXED
+    return result
+
+
+class CustomRow(QWidget):
+    """Editable "name: value" row for a descriptor that is not in the dashboard."""
+
+    def __init__(self, dialog, name="", value=None, names=(), values=()):
+        super().__init__()
+        self.dialog = dialog
+        self.original_name = name or None
+        self.original_value = value
+        self.name = QComboBox()
+        self.name.setEditable(True)
+        self.name.addItems(sorted(set(names)))
+        self.name.setCurrentText(name)
+        self.name.lineEdit().setPlaceholderText("Descriptor (p. ej. «Tipo de placaje»)")
+        self.value = QComboBox()
+        self.value.setEditable(True)
+        self.value.addItems(sorted(set(values)))
+        self.value.setCurrentText("" if value is MIXED or value is None else value)
+        self.value.lineEdit().setPlaceholderText(MIXED_TEXT if value is MIXED else "Valor")
+        self.name.currentTextChanged.connect(self._update_values)
+        remove = QToolButton()
+        remove.setText("✕")
+        remove.setToolTip("Quitar este descriptor del evento")
+        remove.setAutoRaise(True)
+        remove.clicked.connect(lambda: dialog.remove_custom_row(self))
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.name, 1)
+        layout.addWidget(QLabel(":"))
+        layout.addWidget(self.value, 1)
+        layout.addWidget(remove)
+
+    def _update_values(self, name):
+        current = self.value.currentText()
+        self.value.clear()
+        self.value.addItems(sorted(self.dialog.known_values(name)))
+        self.value.setCurrentText(current)
+
+    def result(self):
+        return self.name.currentText().strip(), self.value.currentText().strip()
 
 
 class DescriptorDialog(QDialog):
-    """Descriptor buttons/dropdowns with their hotkeys; Enter saves, Esc skips."""
-
-    def __init__(self, dashboard, event, auto_close=False, other_locations=(), parent=None):
+    def __init__(self, dashboard, events, auto_close=False, other_locations=(), usage=None, parent=None):
         super().__init__(parent)
-        when = format_time(event.start_ms)
-        if event.kind == DURATION:
-            when += f" → {format_time(event.end_ms)}"
-        self.setWindowTitle(f"Descriptores — {event.category}")
-        self.qualifiers = dict(event.qualifiers)
-        self.location = event.location
-        self.descriptors = dashboard.descriptors()
+        events = events if isinstance(events, (list, tuple)) else [events]
+        self.events = list(events)
+        self.single = len(self.events) == 1
+        self.usage = usage or {}
+        first = self.events[0]
+        self.setWindowTitle(f"Descriptores — {first.category}" if self.single
+                            else f"Descriptores de {len(self.events)} eventos")
+
+        self.state = common_values(self.events)   # name -> value | MIXED; missing = no value
+        self.touched = set()                       # names changed in this dialog
+        self.location = first.location if self.single else None
+        # Descriptors asked by every selected event (each kind of event asks for its own).
+        asked = [set(d.id for d in dashboard.descriptors_for(e)) for e in self.events]
+        common = set.intersection(*asked) if asked else set()
+        self.descriptors = [d for d in dashboard.descriptors() if d.id in common]
+        self.dashboard_names = {d.label for d in self.descriptors}
+        # With several kinds of event, descriptors asked by only some of them are left out
+        # entirely (editing them together could put e.g. "Salida" on a lineout).
+        some = set.union(*asked) if asked else set()
+        self.hidden_names = {d.label for d in dashboard.descriptors() if d.id in some - common}
         self._buttons = {}   # descriptor name -> {option: button}
         self._combos = {}
+        self._spins = {}
+        self._mixed_labels = {}
+        self.custom_rows = []
+        self.removed_custom = set()
 
-        header = QLabel(f"<span style='font-size:15px'><b style='color:{event.color}'>■</b> "
-                        f"<b>{event.category}</b></span> &nbsp; {when}")
         layout = QVBoxLayout(self)
-        layout.addWidget(header)
+        layout.addWidget(self._header())
 
+        content = QWidget()
+        body = QVBoxLayout(content)
+        body.setContentsMargins(0, 0, 0, 0)
         for descriptor in self.descriptors:
-            box = QGroupBox(descriptor.label)
-            box.setStyleSheet(f"QGroupBox {{ font-weight: bold; color: {descriptor.color}; }}")
-            if descriptor.display == "dropdown":
-                combo = QComboBox()
-                combo.addItem(NO_VALUE, None)
-                for option in descriptor.options:
-                    combo.addItem(f"{option.label}  [{option.hotkey}]" if option.hotkey else option.label, option.label)
-                current = self.qualifiers.get(descriptor.label)
-                combo.setCurrentIndex(max(0, combo.findData(current)) if current else 0)
-                combo.currentIndexChanged.connect(
-                    lambda _i, d=descriptor, c=combo: self._choose(d.label, c.currentData()))
-                QHBoxLayout(box).addWidget(combo)
-                self._combos[descriptor.label] = combo
-            else:
-                grid = QGridLayout(box)
-                columns = max(2, min(4, len(descriptor.options)))
-                buttons = {}
-                for i, option in enumerate(descriptor.options):
-                    text = f"{option.label} [{option.hotkey}]" if option.hotkey else option.label
-                    button = QPushButton(text)
-                    button.setCheckable(True)
-                    button.setAutoDefault(False)
-                    button.setMinimumHeight(34)
-                    button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-                    button.setStyleSheet(button_style(descriptor.color))
-                    button.clicked.connect(lambda checked, d=descriptor.label, o=option.label:
-                                           self._choose(d, o if checked else None))
-                    grid.addWidget(button, i // columns, i % columns)
-                    buttons[option.label] = button
-                self._buttons[descriptor.label] = buttons
-            layout.addWidget(box)
-            for option in descriptor.options:
-                if option.hotkey:
-                    shortcut = QShortcut(QKeySequence(option.hotkey), self)
-                    shortcut.activated.connect(lambda d=descriptor.label, o=option.label: self._toggle(d, o))
+            body.addWidget(self._dashboard_group(descriptor))
+        body.addWidget(self._custom_group())
 
         self.pitch = None
-        pitch = dashboard.pitch()
-        if pitch is not None:
+        pitch = dashboard.pitch_for(first)
+        if pitch is not None and self.single:
             box = QGroupBox(f"{pitch.label} — haz clic para marcar la posición")
             box_layout = QVBoxLayout(box)
             self.pitch = PitchWidget(pitch.pitch_spec(), pitch.color)
@@ -97,35 +150,158 @@ class DescriptorDialog(QDialog):
             clear.clicked.connect(lambda: self._set_location(None, None))
             box_layout.addWidget(self.pitch)
             box_layout.addWidget(clear, 0, Qt.AlignRight)
-            layout.addWidget(box)
+            body.addWidget(box)
             self._others = list(other_locations)
+        body.addStretch(1)
 
-        self.auto_close = QCheckBox("Cerrar al completar todos los descriptores")
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
+
+        self.auto_close = QCheckBox("Cerrar al completar todos los descriptores del tablero")
         self.auto_close.setChecked(auto_close)
+        self.auto_close.setVisible(self.single)
         layout.addWidget(self.auto_close)
         buttons = QDialogButtonBox()
         save = buttons.addButton("Guardar (Intro)", QDialogButtonBox.AcceptRole)
-        skip = buttons.addButton("Omitir (Esc)", QDialogButtonBox.RejectRole)
+        skip = buttons.addButton("Cancelar (Esc)" if not self.single else "Omitir (Esc)", QDialogButtonBox.RejectRole)
         save.setDefault(True)
         skip.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.resize(460, min(820, 260 + 90 * len(self.descriptors)))
         self._refresh()
+
+    # --- construction -------------------------------------------------------
+
+    def _header(self):
+        if self.single:
+            e = self.events[0]
+            when = format_time(e.start_ms) + (f" → {format_time(e.end_ms)}" if e.kind == DURATION else "")
+            text = (f"<span style='font-size:15px'><b style='color:{e.color}'>■</b> <b>{e.category}</b></span>"
+                    f" &nbsp; {when}")
+        else:
+            categories = sorted({e.category for e in self.events})
+            text = (f"<span style='font-size:15px'><b>{len(self.events)} eventos</b></span> &nbsp; "
+                    f"{', '.join(categories[:4])}{'…' if len(categories) > 4 else ''}<br>"
+                    "<small>Solo se cambia lo que toques; lo marcado como «varios valores» se mantiene.</small>")
+        label = QLabel(text)
+        label.setWordWrap(True)
+        return label
+
+    def _dashboard_group(self, descriptor):
+        name = descriptor.label
+        box = QGroupBox(name)
+        box.setStyleSheet(f"QGroupBox {{ font-weight: bold; color: {descriptor.color}; }}")
+        outer = QVBoxLayout(box)
+        row = QHBoxLayout()
+        mixed = QLabel(f"<i>{MIXED_TEXT}</i>")
+        self._mixed_labels[name] = mixed
+        clear = QToolButton()
+        clear.setText("✕")
+        clear.setAutoRaise(True)
+        clear.setToolTip(f"Quitar «{name}» del evento")
+        clear.clicked.connect(lambda _=False, n=name: self._choose(n, None))
+        if descriptor.display == NUMBER:
+            spin = number_spin(descriptor)
+            spin.setFocusPolicy(Qt.StrongFocus)
+            spin.valueChanged.connect(lambda _v, n=name, sp=spin: self._choose(n, spin_value(sp)))
+            row.addWidget(spin, 0)
+            row.addStretch(1)
+            self._spins[name] = spin
+        elif descriptor.display == "dropdown":
+            combo = QComboBox()
+            combo.setEditable(True)  # a value that is not in the list can be typed
+            combo.lineEdit().setPlaceholderText(NO_VALUE)
+            known = [o.label for o in descriptor.options]
+            extra = sorted(v for v in self.usage.get(name, {}) if v not in known)
+            for option in descriptor.options:
+                combo.addItem(option.label, option.label)
+            for value in extra:
+                combo.addItem(value, value)
+            combo.lineEdit().editingFinished.connect(lambda n=name, c=combo: self._combo_edited(n, c))
+            combo.activated.connect(lambda _i, n=name, c=combo: self._combo_edited(n, c))
+            row.addWidget(combo, 1)
+            self._combos[name] = combo
+        else:
+            grid = QGridLayout()
+            columns = max(2, min(4, len(descriptor.options)))
+            buttons = {}
+            for i, option in enumerate(descriptor.options):
+                text = f"{option.label} [{option.hotkey}]" if option.hotkey else option.label
+                button = QPushButton(text)
+                button.setCheckable(True)
+                button.setAutoDefault(False)
+                button.setMinimumHeight(34)
+                button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                button.setStyleSheet(button_style(descriptor.color))
+                button.clicked.connect(lambda checked, n=name, o=option.label: self._choose(n, o if checked else None))
+                grid.addWidget(button, i // columns, i % columns)
+                buttons[option.label] = button
+            self._buttons[name] = buttons
+            row.addLayout(grid, 1)
+        row.addWidget(clear, 0, Qt.AlignTop)
+        outer.addLayout(row)
+        outer.addWidget(mixed)
+        for option in descriptor.options:
+            if option.hotkey:
+                shortcut = QShortcut(QKeySequence(option.hotkey), self)
+                shortcut.activated.connect(lambda n=name, o=option.label: self._toggle(n, o))
+        return box
+
+    def _custom_group(self):
+        """Values for descriptors this event does not ask for: shown only if there are any."""
+        box = QGroupBox("Otros descriptores")
+        box.setToolTip("Descriptores que este tipo de evento no pide (p. ej. de análisis anteriores)")
+        self._custom_layout = QVBoxLayout(box)
+        for name in sorted(n for n in self.state if n not in self.dashboard_names and n not in self.hidden_names):
+            self._add_custom_row(name, self.state[name])
+        box.setVisible(bool(self.custom_rows))
+        return box
+
+    def known_values(self, name):
+        return set(self.usage.get(name, {}))
+
+    def _add_custom_row(self, name="", value=None, focus=False):
+        names = [n for n in self.usage if n not in self.dashboard_names]
+        row = CustomRow(self, name, value, names, self.known_values(name))
+        self._custom_layout.addWidget(row)
+        self.custom_rows.append(row)
+        if focus:
+            row.name.setFocus()
+        return row
+
+    def remove_custom_row(self, row):
+        if row.original_name:
+            self.removed_custom.add(row.original_name)
+        self.custom_rows.remove(row)
+        row.deleteLater()
 
     # --- state --------------------------------------------------------------
 
     def _choose(self, name, value):
         if value:
-            self.qualifiers[name] = value
+            self.state[name] = value
         else:
-            self.qualifiers.pop(name, None)
+            self.state.pop(name, None)
+        self.touched.add(name)
         self._refresh()
         self._maybe_close()
 
+    def _combo_edited(self, name, combo):
+        """Only a real change counts (leaving an untouched "varios valores" box keeps them)."""
+        text = combo.currentText().strip()
+        current = self.state.get(name)
+        if text == ("" if current in (None, MIXED) else current):
+            return
+        self._choose(name, text or None)
+
     def _toggle(self, name, option):
         """Hotkey: pick the option, or clear it if it was already chosen."""
-        self._choose(name, None if self.qualifiers.get(name) == option else option)
+        self._choose(name, None if self.state.get(name) == option else option)
 
     def _set_location(self, x, y):
         self.location = (round(x, 4), round(y, 4)) if x is not None else None
@@ -134,18 +310,63 @@ class DescriptorDialog(QDialog):
     def _refresh(self):
         for name, buttons in self._buttons.items():
             for label, button in buttons.items():
-                button.setChecked(self.qualifiers.get(name) == label)
+                button.setChecked(self.state.get(name) == label)
         for name, combo in self._combos.items():
+            value = self.state.get(name)
             combo.blockSignals(True)
-            value = self.qualifiers.get(name)
-            combo.setCurrentIndex(max(0, combo.findData(value)) if value else 0)
+            combo.setCurrentText("" if value is MIXED or value is None else value)
             combo.blockSignals(False)
+        for name, spin in self._spins.items():
+            value = self.state.get(name)
+            set_spin_value(spin, None if value is MIXED else value)
+        for name, label in self._mixed_labels.items():
+            label.setVisible(self.state.get(name) is MIXED)
         if self.pitch is not None:
             self.pitch.set_marker(self.location, self._others)
 
     def complete(self) -> bool:
-        return all(d.label in self.qualifiers for d in self.descriptors)
+        return all(self.state.get(d.label) not in (None, MIXED) for d in self.descriptors)
 
     def _maybe_close(self):
-        if self.auto_close.isChecked() and self.descriptors and self.complete():
+        if self.single and self.auto_close.isChecked() and self.descriptors and self.complete():
             QTimer.singleShot(AUTO_CLOSE_DELAY_MS, self.accept)
+
+    # --- result -------------------------------------------------------------
+
+    def _custom_changes(self) -> dict:
+        """{name: value | None} for the custom descriptors that were added, edited or removed."""
+        changes = {name: None for name in self.removed_custom}
+        for row in self.custom_rows:
+            name, value = row.result()
+            if row.original_name and name != row.original_name:
+                changes[row.original_name] = None   # renamed
+            if not name:
+                continue
+            untouched_mixed = row.original_value is MIXED and not value and name == row.original_name
+            if untouched_mixed:
+                continue
+            if row.original_name == name and value == (row.original_value or ""):
+                continue
+            changes[name] = value or None
+        return changes
+
+    def result_qualifiers(self) -> dict:
+        """{event id: qualifiers after the dialog}."""
+        changes = {name: (None if self.state.get(name) in (None, MIXED) else self.state[name])
+                   for name in self.touched}
+        changes.update(self._custom_changes())
+        result = {}
+        for event in self.events:
+            q = dict(event.qualifiers)
+            for name, value in changes.items():
+                if value is None:
+                    q.pop(name, None)
+                else:
+                    q[name] = value
+            result[event.id] = q
+        return result
+
+    @property
+    def qualifiers(self) -> dict:
+        """Qualifiers of the single event (kept for callers that edit one event)."""
+        return self.result_qualifiers()[self.events[0].id]

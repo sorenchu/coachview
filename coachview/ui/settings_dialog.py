@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -24,7 +24,9 @@ from PySide6.QtWidgets import (
 
 from ..core.clip_export import MODES
 from ..core.settings import PRESETS, default_data_dir
+from ..core.tracking import ALGORITHMS
 from ..exporter.ffmpeg_wrapper import find_ffmpeg
+from .toolbars import HOLD_CHOICES
 
 SPEEDS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -81,6 +83,16 @@ class SettingsDialog(QDialog):
         self.autosave.setSuffix(" min")
         self.autosave.setSpecialValueText("Desactivado")
         form.addRow("Autoguardado del análisis:", self.autosave)
+        self.prefer_x11 = QCheckBox("En escritorios Wayland, usar el modo compatible X11 (recomendado)")
+        self.prefer_x11.setToolTip("Permite mover y acoplar paneles flotantes y recordar la posición de las "
+                                   "ventanas. Se aplica al reiniciar CoachView.")
+        form.addRow(self.prefer_x11)
+        platform = QGuiApplication.platformName()
+        names = {"xcb": "X11", "wayland": "Wayland nativo"}
+        current = QLabel(f"<small>Modo actual: {names.get(platform, platform)}. "
+                         "Los cambios en esta opción se aplican al reiniciar.</small>")
+        current.setWordWrap(True)
+        form.addRow(current)
         return page
 
     def _playback(self):
@@ -113,6 +125,24 @@ class SettingsDialog(QDialog):
         self.font_size.setRange(8, 160)
         self.font_size.setSuffix(" px")
         form.addRow("Tamaño de texto inicial:", self.font_size)
+        self.hold = QComboBox()
+        for value, text in HOLD_CHOICES:
+            self.hold.addItem(text, value)
+        self.hold.setToolTip("Cuánto se ve un dibujo nuevo al avanzar o reproducir el vídeo")
+        form.addRow("Duración en pantalla inicial:", self.hold)
+        note = QLabel("<small>Cada herramienta recuerda además el último estilo que usaste con ella.</small>")
+        note.setWordWrap(True)
+        form.addRow(note)
+        self.tracking_algorithm = QComboBox()
+        for key, name in ALGORITHMS.items():
+            self.tracking_algorithm.addItem(name, key)
+        self.tracking_algorithm.setToolTip("Preciso aguanta mejor cruces y oclusiones; rápido va unas 4 veces más deprisa")
+        form.addRow("Seguimiento de jugadores:", self.tracking_algorithm)
+        self.tracking_run = QDoubleSpinBox()
+        self.tracking_run.setRange(2, 120)
+        self.tracking_run.setSuffix(" s")
+        self.tracking_run.setToolTip("Cuánto vídeo se analiza de cada vez; se amplía solo al acercarse la reproducción")
+        form.addRow("Tramo de seguimiento:", self.tracking_run)
         return page
 
     def _tagging(self):
@@ -221,6 +251,7 @@ class SettingsDialog(QDialog):
         self.data_dir.setText(get("data_dir"))
         self.reopen.setChecked(get("reopen_last_video"))
         self.autosave.setValue(get("autosave_minutes"))
+        self.prefer_x11.setChecked(get("prefer_x11"))
         self._select(self.speed, get("default_speed"))
         self._select(self.freeze, get("freeze_drawings"))
         self.seek_step.setValue(get("seek_step_s"))
@@ -228,6 +259,9 @@ class SettingsDialog(QDialog):
         self._show_color()
         self.width.setValue(round(get("draw_width")))
         self.font_size.setValue(get("draw_font_size"))
+        self._select(self.hold, get("draw_hold_ms"))
+        self._select(self.tracking_algorithm, get("tracking_algorithm"))
+        self.tracking_run.setValue(get("tracking_run_s"))
         self._select(self.default_dashboard, get("default_dashboard"))
         self.before.setValue(get("point_before_ms") / 1000)
         self.after.setValue(get("point_after_ms") / 1000)
@@ -252,12 +286,16 @@ class SettingsDialog(QDialog):
             "data_dir": self.data_dir.text().strip(),
             "reopen_last_video": self.reopen.isChecked(),
             "autosave_minutes": self.autosave.value(),
+            "prefer_x11": self.prefer_x11.isChecked(),
             "default_speed": self.speed.currentData(),
             "freeze_drawings": self.freeze.currentData(),
             "seek_step_s": self.seek_step.value(),
             "draw_color": self._color.name(),
             "draw_width": float(self.width.value()),
             "draw_font_size": self.font_size.value(),
+            "draw_hold_ms": self.hold.currentData(),
+            "tracking_algorithm": self.tracking_algorithm.currentData(),
+            "tracking_run_s": self.tracking_run.value(),
             "default_dashboard": self.default_dashboard.currentData() or "",
             "point_before_ms": round(self.before.value() * 1000),
             "point_after_ms": round(self.after.value() * 1000),

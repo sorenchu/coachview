@@ -25,19 +25,32 @@ OPTIONS = {
     "reopen_last_video": Option("app/reopen_last_video", False, bool),
     "last_video": Option("app/last_video", "", str),
     "autosave_minutes": Option("app/autosave_minutes", 0, int),  # 0 = off
+    "prefer_x11": Option("app/prefer_x11", True, bool),          # XWayland on Wayland desktops
     # Playback
     "default_speed": Option("playback/default_speed", 1.0, float),
+    "volume": Option("playback/volume", 1.0, float),
+    "muted": Option("playback/muted", False, bool),
+    "window_geometry": Option("window/geometry", "", str),
+    "window_state": Option("window/state", "", str),
+    "video_detached": Option("window/video_detached", False, bool),
+    "dashboard_fit": Option("window/dashboard_fit", True, bool),
+    "video_window_geometry": Option("window/video_geometry", "", str),
     "freeze_drawings": Option("playback/freeze_drawings", False, bool),
     "seek_step_s": Option("playback/seek_step_s", 5.0, float),
     # Drawing
     "draw_color": Option("drawing/color", "#ff3b30", str),
     "draw_width": Option("drawing/width", 4.0, float),
     "draw_font_size": Option("drawing/font_size", 28, int),
+    "draw_hold_ms": Option("drawing/hold_ms", 3000, int),
+    "tool_styles": Option("drawing/tool_styles", "", str),        # JSON: tool -> style
+    "drawing_presets": Option("drawing/presets", "", str),        # JSON: quick styles
+    "tracking_algorithm": Option("drawing/tracking_algorithm", "csrt", str),   # "csrt" | "kcf"
+    "tracking_run_s": Option("drawing/tracking_run_s", 10.0, float),
     # Tagging
     "default_dashboard": Option("tagging/default_dashboard", "", str),  # library file name
     "point_before_ms": Option("tagging/point_before_ms", 3000, int),
     "point_after_ms": Option("tagging/point_after_ms", 3000, int),
-    "pause_on_tag": Option("tagging/pause_on_tag", False, bool),
+    "pause_on_tag": Option("tagging/pause_on_tag", True, bool),
     "ask_descriptors": Option("tagging/ask_descriptors", True, bool),
     "descriptor_autoclose": Option("tagging/descriptor_autoclose", False, bool),
     # Export

@@ -8,6 +8,7 @@ item coordinates); the painter path is derived from them. That pair, plus the
 style and the item transform, is exactly what gets persisted.
 """
 
+import bisect
 import math
 import uuid
 from dataclasses import dataclass, field
@@ -41,6 +42,12 @@ CLOSED_KINDS = {"rect", "ellipse", "polygon", "spotlight", "spotlight_polygon", 
 SPOTLIGHT_KINDS = {"spotlight", "spotlight_polygon"}
 
 
+# How long a drawing stays on screen after the frame it was drawn on (Style.hold_ms).
+HOLD_FRAME = 0       # only its own frame
+HOLD_ALWAYS = -1     # until the user hides it ("Ocultar desde aquí" sets a concrete duration)
+HOLD_EVENT = -2      # UI choice only: resolved to "until the end of the event" when applied
+
+
 @dataclass(frozen=True)
 class Style:
     color: QColor = field(default_factory=lambda: QColor("#ff3b30"))
@@ -48,6 +55,22 @@ class Style:
     dashed: bool = False
     filled: bool = False
     font_size: int = 28
+    hold_ms: int = 3000
+
+
+def hold_frames(hold_ms: int, frame_ms: float) -> int | None:
+    """Extra frames a drawing stays visible; None means until hidden."""
+    if hold_ms == HOLD_ALWAYS:
+        return None
+    return max(0, round(hold_ms / frame_ms))
+
+
+def visible_at(item, frame: int, frame_ms: float) -> bool:
+    """Whether a (non-track) drawing registered at `item.frame` is shown at `frame`."""
+    if item.frame is None or frame < item.frame:
+        return False
+    extra = hold_frames(item.style().hold_ms, frame_ms)
+    return extra is None or frame <= item.frame + extra
 
 
 class Calibration:
@@ -136,6 +159,14 @@ def build_path(kind: str, points, closed: bool) -> QPainterPath:
 
 # --- items ------------------------------------------------------------------
 
+KIND_NAMES = {
+    "freehand": "Trazo a mano", "line": "Línea", "arrow": "Flecha", "curve": "Curva",
+    "curve_arrow": "Flecha curva", "rect": "Rectángulo", "ellipse": "Elipse", "polygon": "Polígono",
+    "spotlight": "Foco", "spotlight_polygon": "Foco libre", "text": "Texto", "distance": "Distancia",
+    "angle": "Ángulo", "area": "Área", "track": "Jugador seguido", "track_spotlight": "Foco que sigue",
+}
+
+
 class Annotation:
     """Mixin shared by every annotation item."""
 
@@ -151,6 +182,9 @@ class Annotation:
 
     def style(self) -> Style:
         return self._style
+
+    def kind_label(self) -> str:
+        return KIND_NAMES.get(self.kind, self.kind)
 
     def set_style(self, style: Style):
         self.prepareGeometryChange()
@@ -192,6 +226,16 @@ class ShapeAnnotation(Annotation, QGraphicsItem):
 
     def path(self) -> QPainterPath:
         return QPainterPath(self._path)
+
+    def geometry(self):
+        """(kind, points, closed): everything that defines the shape, for undo."""
+        return self.kind, self.points(), self.closed
+
+    def set_geometry(self, geometry):
+        kind, points, closed = geometry
+        self.kind = kind
+        self.arrow = kind in ARROW_KINDS
+        self.set_points(points, closed)
 
     def _build_path(self) -> QPainterPath:
         return build_path(self.kind, self._points, self.closed)
@@ -652,11 +696,160 @@ class TextAnnotation(Annotation, QGraphicsTextItem):
         self.finish_editing()
 
 
+# --- player tracking --------------------------------------------------------
+
+TRACK_KINDS = {"track", "track_spotlight"}
+
+# Tracking status of a TrackMixin item.
+IDLE = "idle"           # open: positions known up to some frame, can be extended
+TRACKING = "tracking"   # a background job is adding positions
+LOST = "lost"           # the tracker lost the player; reposition it to continue
+ENDED = "ended"         # finished by the user (or at the end of the video)
+
+
+class TrackMixin:
+    """A highlight that follows a player: one center position per video frame.
+
+    The item's local geometry is centered on (0, 0) and its scene position is the
+    player's position at the frame being shown (see `apply_frame`)."""
+
+    def init_track(self, start_frame: int, center: QPointF):
+        self.start_frame = start_frame
+        self.end_frame = None
+        self.positions = {start_frame: QPointF(center)}
+        self.keyframes = {start_frame}
+        self.status = IDLE
+        self.job_id = 0
+        self._keys = None
+        self.setTransformOriginPoint(QPointF(0, 0))
+        self.setPos(center)
+
+    # state ---------------------------------------------------------------
+    def state(self):
+        return (self.start_frame, self.end_frame, dict(self.positions), set(self.keyframes), self.status)
+
+    def set_state(self, state):
+        self.start_frame, self.end_frame, positions, keyframes, self.status = state
+        self.positions = dict(positions)
+        self.keyframes = set(keyframes)
+        self._keys = None
+
+    def _sorted_keys(self):
+        if self._keys is None:
+            self._keys = sorted(self.positions)
+        return self._keys
+
+    def last_known_frame(self) -> int:
+        return self._sorted_keys()[-1]
+
+    def last_frame(self) -> int:
+        """Last frame where the highlight is shown."""
+        last = self.last_known_frame()
+        return min(last, self.end_frame) if self.end_frame is not None else last
+
+    def is_open(self) -> bool:
+        return self.end_frame is None and self.status in (IDLE, TRACKING)
+
+    def add_positions(self, positions: dict):
+        for frame, (x, y) in positions.items():
+            if frame >= self.start_frame and (self.end_frame is None or frame <= self.end_frame):
+                self.positions[frame] = QPointF(x, y)
+        self._keys = None
+
+    def truncate_after(self, frame: int):
+        self.positions = {f: p for f, p in self.positions.items() if f <= frame}
+        self.keyframes = {f for f in self.keyframes if f <= frame}
+        self._keys = None
+
+    def set_keyframe(self, frame: int, center: QPointF):
+        self.truncate_after(frame)
+        self.positions[frame] = QPointF(center)
+        self.keyframes.add(frame)
+        self.start_frame = min(self.start_frame, frame)
+        if self.end_frame is not None and self.end_frame < frame:
+            self.end_frame = None
+        self._keys = None
+
+    # geometry --------------------------------------------------------------
+    def position_at(self, frame: int):
+        if frame < self.start_frame or frame > self.last_frame():
+            return None
+        point = self.positions.get(frame)
+        if point is not None:
+            return QPointF(point)
+        keys = self._sorted_keys()
+        i = bisect.bisect_left(keys, frame)
+        a, b = keys[i - 1], keys[i]
+        t = (frame - a) / (b - a)
+        return self.positions[a] + (self.positions[b] - self.positions[a]) * t
+
+    def apply_frame(self, frame: int) -> bool:
+        """Move to the player's position at `frame`; returns whether it is shown."""
+        point = self.position_at(frame)
+        if point is None:
+            self.setVisible(False)
+            return False
+        if self.pos() != point:
+            self.setPos(point)
+        self.setVisible(True)
+        return True
+
+    def tracking_box(self):
+        """(width, height) in scene pixels of the area used to recognise the player."""
+        rect = self._path.boundingRect()
+        return rect.width() * self.scale(), rect.height() * self.scale()
+
+
+def _ellipse_points(rx, ry):
+    return [QPointF(-rx, -ry), QPointF(rx, ry)]
+
+
+class TrackRing(TrackMixin, ShapeAnnotation):
+    """Ring around a player that follows them."""
+
+    def __init__(self, rx, ry, style, unit, start_frame, center):
+        ShapeAnnotation.__init__(self, "track", _ellipse_points(rx, ry), style, unit, closed=True)
+        self.init_track(start_frame, center)
+
+    def _build_path(self):
+        path = QPainterPath()
+        if len(self._points) >= 2:
+            path.addEllipse(QRectF(self._points[0], self._points[1]).normalized())
+        return path
+
+    def _paint_body(self, painter):
+        # Dark halo under the colored ring keeps it readable on any background.
+        halo = QPen(QColor(0, 0, 0, 120), self.pen_width() * 2.2)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(halo)
+        painter.drawPath(self._path)
+        super()._paint_body(painter)
+
+
+class TrackSpotlight(TrackMixin, SpotlightItem):
+    """Spotlight that follows a player (the rest of the frame is darkened)."""
+
+    def __init__(self, rx, ry, style, unit, start_frame, center):
+        SpotlightItem.__init__(self, "track_spotlight", _ellipse_points(rx, ry), style, unit)
+        self.init_track(start_frame, center)
+
+    def _build_path(self):
+        path = QPainterPath()
+        if len(self._points) >= 2:
+            path.addEllipse(QRectF(self._points[0], self._points[1]).normalized())
+        return path
+
+
+def create_track(kind, rx, ry, style, unit, start_frame, center):
+    cls = TrackSpotlight if kind == "track_spotlight" else TrackRing
+    return cls(rx, ry, style, unit, start_frame, center)
+
+
 # --- factory ----------------------------------------------------------------
 
 SHAPE_KINDS = {"freehand", "line", "arrow", "curve", "curve_arrow", "rect", "ellipse", "polygon"}
 MEASUREMENT_CLASSES = {"distance": DistanceItem, "angle": AngleItem, "area": AreaItem}
-ALL_KINDS = SHAPE_KINDS | SPOTLIGHT_KINDS | set(MEASUREMENT_CLASSES) | {"text"}
+ALL_KINDS = SHAPE_KINDS | SPOTLIGHT_KINDS | set(MEASUREMENT_CLASSES) | TRACK_KINDS | {"text"}
 
 
 def create_shape(kind, points, style, unit, calibration=None, closed=None):

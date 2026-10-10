@@ -23,7 +23,7 @@ from ..core.clip_export import MODES
 
 
 class ExportDialog(QDialog):
-    def __init__(self, settings, suggested_path, clip_count, total_ms, drawing_count, parent=None):
+    def __init__(self, settings, suggested_path, clip_count, total_ms, drawing_count, track_count=0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Exportar clips a MP4")
         self.resize(560, 0)
@@ -39,10 +39,14 @@ class ExportDialog(QDialog):
         self.merge = QCheckBox("Unir clips solapados")
         self.merge.setChecked(settings.get("merge_overlaps"))
 
-        self.drawings = QGroupBox(f"Incluir los dibujos ({drawing_count} fotogramas con dibujos en estos clips)")
+        found = [f"{drawing_count} fotogramas con dibujos"]
+        if track_count:
+            found.append(f"{track_count} {'jugador seguido' if track_count == 1 else 'jugadores seguidos'}")
+        self.drawings = QGroupBox(f"Incluir los dibujos ({' y '.join(found)} en estos clips)")
         self.drawings.setCheckable(True)
-        self.drawings.setChecked(settings.get("export_drawings") and drawing_count > 0)
-        self.drawings.setEnabled(drawing_count > 0)
+        has_any = drawing_count > 0 or track_count > 0
+        self.drawings.setChecked(settings.get("export_drawings") and has_any)
+        self.drawings.setEnabled(has_any)
         self.mode = QComboBox()
         for key, name in MODES.items():
             self.mode.addItem(name, key)
@@ -58,9 +62,12 @@ class ExportDialog(QDialog):
         self.hint.setWordWrap(True)
         form = QFormLayout(self.drawings)
         form.addRow("Modo:", self.mode)
-        form.addRow("Duración del dibujo:", self.hold)
+        form.addRow("Pausa / duración mínima:", self.hold)
         form.addRow(self.hint)
-        if drawing_count == 0:
+        if track_count:
+            form.addRow(QLabel("<small>Los círculos y focos que siguen a jugadores se mueven con ellos en el "
+                               "vídeo exportado.</small>"))
+        if not has_any:
             form.addRow(QLabel("<small>Los clips seleccionados no tienen dibujos.</small>"))
 
         layout = QVBoxLayout(self)
@@ -78,9 +85,11 @@ class ExportDialog(QDialog):
 
     def _update_hint(self):
         if self.mode.currentData() == "freeze":
-            text = "El vídeo se detiene en el fotograma dibujado durante ese tiempo (con el audio en silencio) y luego sigue."
+            text = ("El vídeo se detiene ese tiempo en cada fotograma dibujado (audio en silencio) y luego sigue; "
+                    "los dibujos con duración continúan visibles el tiempo que indica cada uno.")
         else:
-            text = "El dibujo aparece encima del vídeo, que sigue reproduciéndose, durante ese tiempo."
+            text = ("Cada dibujo aparece sobre el vídeo en marcha el tiempo que indica su duración; "
+                    "los de «solo este fotograma» se ven durante este tiempo.")
         self.hint.setText(f"<small>{text}</small>")
 
     def _browse(self):

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QAbstractItemView,
     QDoubleSpinBox,
     QHBoxLayout,
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.clip_export import NONE, drawings_in, plan
+from ..core.clip_export import FREEZE, NONE, drawings_in, plan
 from ..exporter.ffmpeg_wrapper import ClipExporter, merge_overlaps
 from .export_dialog import ExportDialog
 from ..models.event import format_time
@@ -163,8 +164,9 @@ class PlaylistWidget(QWidget):
         safe_title = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in self.title).strip() or "clips"
         suggested = Path(src).with_name(f"{Path(src).stem} - {safe_title}.mp4")
         drawing_times = self.drawings.times() if self.drawings else []
+        track_count = self.drawings.track_count(clips) if self.drawings else 0
         dialog = ExportDialog(self.settings, suggested, len(clips), sum(e - s for s, e in clips),
-                              len(drawings_in(clips, drawing_times)), self)
+                              len(drawings_in(clips, drawing_times)), track_count, self)
         if not dialog.exec():
             return
         options = dialog.values()
@@ -177,13 +179,27 @@ class PlaylistWidget(QWidget):
 
         # Burn-in: one transparent PNG per annotated frame inside the clips.
         temp_dir = Path(tempfile.mkdtemp(prefix="coachview-export-"))
-        drawings = []
+        drawings, freezes = [], {}
+        mode = options["mode"]
         if options["drawings"]:
-            for t in drawings_in(clips, drawing_times):
-                png = temp_dir / f"{t}.png"
-                self.drawings.render(t).save(str(png))
-                drawings.append((t, png))
-        segments = plan(clips, drawings, options["mode"] if drawings else NONE, options["hold_ms"])
+            last_end = max(e for _s, e in clips)
+            for n, (t, duration, frame, items) in enumerate(self.drawings.groups()):
+                if t > last_end:
+                    continue
+                png = temp_dir / f"group{n}.png"
+                self.drawings.render_items(frame, items).save(str(png))
+                drawings.append((t, png, duration))
+            if mode == FREEZE:
+                # The frozen frame shows everything visible then (including still player tracks);
+                # while the video runs, tracks come from the image sequences.
+                for t in drawings_in(clips, drawing_times):
+                    png = temp_dir / f"freeze{t}.png"
+                    self.drawings.render(t, tracks=True).save(str(png))
+                    freezes[t] = png
+        segments = plan(clips, drawings, mode if drawings else NONE, options["hold_ms"], freezes)
+        if options["drawings"] and track_count and not self._render_track_sequences(segments, temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
 
         progress = QProgressDialog(f"Exportando {len(clips)} clips con FFmpeg…", "Cancelar", 0, 1000, self)
         progress.setWindowTitle("Exportar vídeo")
@@ -206,3 +222,33 @@ class PlaylistWidget(QWidget):
 
         self.exporter.finished.connect(done)
         self.exporter.start_segments(src, segments, output)
+
+    def _render_track_sequences(self, segments, temp_dir) -> bool:
+        """One transparent PNG per video frame where tracks are shown; False if cancelled."""
+        jobs = []
+        for i, seg in enumerate(segments):
+            if not seg.freeze_ms:
+                frames = self.drawings.track_frames(seg.start_ms, seg.end_ms)
+                if frames:
+                    jobs.append((i, seg, frames[0], frames[-1]))
+        total = sum(last - first + 1 for _i, _s, first, last in jobs)
+        progress = QProgressDialog("Preparando los jugadores seguidos…", "Cancelar", 0, max(1, total), self)
+        progress.setWindowTitle("Exportar vídeo")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+        done = 0
+        for i, seg, first, last in jobs:
+            folder = temp_dir / f"seq{i}"
+            folder.mkdir()
+            for n, frame in enumerate(range(first, last + 1)):
+                self.drawings.render_tracks(frame).save(str(folder / f"{n:06d}.png"), "PNG", 90)
+                done += 1
+                if done % 5 == 0:
+                    progress.setValue(done)
+                    QApplication.processEvents()
+                    if progress.wasCanceled():
+                        return False
+            offset = max(0, self.drawings.frame_time(first) - seg.start_ms)
+            seg.sequence = (str(folder / "%06d.png"), self.drawings.fps, offset)
+        progress.reset()
+        return True

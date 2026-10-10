@@ -61,6 +61,22 @@ class UpdateEventCommand(_EventCommand):
         self.manager._replace(self.old)
 
 
+class UpdateEventsCommand(_EventCommand):
+    """Several events changed at once (bulk descriptor edits) as a single undo step."""
+
+    def __init__(self, manager, olds, news, text):
+        super().__init__(text)
+        self.manager = manager
+        self.olds = [e.copy() for e in olds]
+        self.news = [e.copy() for e in news]
+
+    def redo(self):
+        self.manager._replace_many(self.news)
+
+    def undo(self):
+        self.manager._replace_many(self.olds)
+
+
 class EventManager(QObject):
     eventsChanged = Signal()
     eventTagged = Signal(str)       # id of an event created by the user
@@ -200,6 +216,60 @@ class EventManager(QObject):
         if new.qualifiers != old.qualifiers or new.location != old.location:
             self.undo_stack.push(UpdateEventCommand(self, old, new, f"Descriptores de «{old.category}»"))
 
+    def update_qualifiers(self, changes: dict, text="Editar descriptores", locations=None):
+        """`changes`: {event id: new qualifiers dict}; `locations`: optional {event id: location}.
+        Everything is applied as one undo step."""
+        locations = locations or {}
+        olds, news = [], []
+        for event_id, qualifiers in changes.items():
+            old = self._events.get(event_id)
+            if old is None:
+                continue
+            new = old.copy()
+            new.qualifiers = {k: v for k, v in qualifiers.items() if k and v}
+            if event_id in locations:
+                new.location = tuple(locations[event_id]) if locations[event_id] else None
+            if new.qualifiers != old.qualifiers or new.location != old.location:
+                olds.append(old)
+                news.append(new)
+        if news:
+            self.undo_stack.push(UpdateEventsCommand(self, olds, news, text))
+        return len(news)
+
+    def qualifier_usage(self) -> dict:
+        """{descriptor name: {value: number of events}} over all events."""
+        usage = {}
+        for e in self._events.values():
+            for name, value in e.qualifiers.items():
+                usage.setdefault(name, {})
+                usage[name][value] = usage[name].get(value, 0) + 1
+        return usage
+
+    def rename_qualifier(self, name, new_name, value=None, new_value=None):
+        """Rename a descriptor (value None) or one of its values in every event.
+        Renaming onto an existing descriptor merges them (the renamed value wins)."""
+        changes = {}
+        for e in self._events.values():
+            if name not in e.qualifiers or (value is not None and e.qualifiers[name] != value):
+                continue
+            q = dict(e.qualifiers)
+            current = q.pop(name)
+            q[new_name] = new_value if value is not None else current
+            changes[e.id] = q
+        what = f"{name}: {value} → {new_value}" if value is not None else f"{name} → {new_name}"
+        return self.update_qualifiers(changes, f"Renombrar {what}")
+
+    def remove_qualifier(self, name, value=None):
+        """Remove a descriptor (or only one of its values) from every event."""
+        changes = {}
+        for e in self._events.values():
+            if name in e.qualifiers and (value is None or e.qualifiers[name] == value):
+                q = dict(e.qualifiers)
+                q.pop(name)
+                changes[e.id] = q
+        what = f"{name}: {value}" if value is not None else name
+        return self.update_qualifiers(changes, f"Quitar {what}")
+
     def remove(self, event_ids):
         events = [self._events[i] for i in event_ids if i in self._events]
         if events:
@@ -290,6 +360,15 @@ class EventManager(QObject):
         for i in ids:
             self._events.pop(i, None)
         self.eventsChanged.emit()
+
+    def _replace_many(self, events):
+        for event in events:
+            copy = event.copy()
+            copy.drawings = self._drawings_for(copy)
+            self._events[copy.id] = copy
+        self.eventsChanged.emit()
+        for event in events:
+            self.eventUpdated.emit(event.id)
 
     def _replace(self, event):
         copy = event.copy()

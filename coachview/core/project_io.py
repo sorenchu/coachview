@@ -22,6 +22,13 @@ from .annotations import (
     TextAnnotation,
     apply_state,
     create_shape,
+    create_track,
+    ENDED,
+    IDLE,
+    LOST,
+    TRACK_KINDS,
+    TRACKING,
+    TrackMixin,
 )
 from ..models.dashboard import Dashboard, DashboardError
 from ..models.event import Event
@@ -56,6 +63,7 @@ def style_to_dict(style: Style) -> dict:
         "dashed": style.dashed,
         "filled": style.filled,
         "font_size": style.font_size,
+        "hold_ms": style.hold_ms,
     }
 
 
@@ -89,6 +97,19 @@ def annotation_to_dict(item, frame_ms: float) -> dict:
     if isinstance(item, TextAnnotation):
         data["scene_points"] = [_xy(item.pos())]
         data["attributes"]["text"] = item.toPlainText()
+    if isinstance(item, TrackMixin):
+        def ms(frame):
+            return round(frame * frame_ms)
+        data["transform"]["position"] = [0, 0]  # the position comes from the track, frame by frame
+        data["scene_points"] = []
+        data["attributes"].update({
+            "start_ms": ms(item.start_frame),
+            "end_ms": ms(item.end_frame) if item.end_frame is not None else None,
+            "status": item.status if item.status != TRACKING else IDLE,
+            "positions": [[ms(f), round(item.positions[f].x(), 1), round(item.positions[f].y(), 1)]
+                          for f in sorted(item.positions)],
+            "keyframes_ms": [ms(f) for f in sorted(item.keyframes)],
+        })
     return data
 
 
@@ -140,6 +161,8 @@ def style_from_dict(data: dict) -> Style:
         dashed=bool(data.get("dashed", default.dashed)),
         filled=bool(data.get("filled", default.filled)),
         font_size=int(data.get("font_size", default.font_size)),
+        # Files from before on-screen durations: drawings belonged to a single frame.
+        hold_ms=int(data.get("hold_ms", 0)),
     )
 
 
@@ -152,6 +175,8 @@ def annotation_from_dict(data: dict, frame_ms: float, unit: float, view):
     attributes = data.get("attributes", {})
     if kind == "text":
         item = TextAnnotation(attributes.get("text", ""), style, unit, view.on_text_edit_finished)
+    elif kind in TRACK_KINDS:
+        return _track_from_dict(data, kind, style, unit, frame_ms)
     else:
         points = [_point(p) for p in data.get("points", [])]
         if not points:
@@ -174,6 +199,37 @@ def annotation_from_dict(data: dict, frame_ms: float, unit: float, view):
     else:
         frame = int(data["frame"])
     return item, frame
+
+
+def _track_from_dict(data, kind, style, unit, frame_ms):
+    attributes = data.get("attributes", {})
+    points = [_point(p) for p in data.get("points", [])]
+    positions = attributes.get("positions") or []
+    if len(points) < 2 or not positions:
+        raise FormatError("seguimiento sin geometría o sin posiciones")
+
+    def frame(ms):
+        return round(float(ms) / frame_ms)
+
+    rx = abs(points[1].x() - points[0].x()) / 2
+    ry = abs(points[1].y() - points[0].y()) / 2
+    start = frame(attributes.get("start_ms", positions[0][0]))
+    item = create_track(kind, rx, ry, style, unit, start, QPointF(positions[0][1], positions[0][2]))
+    end_ms = attributes.get("end_ms")
+    status = attributes.get("status", IDLE)
+    item.set_state((
+        start,
+        frame(end_ms) if end_ms is not None else None,
+        {frame(t): QPointF(x, y) for t, x, y in positions},
+        {frame(t) for t in attributes.get("keyframes_ms", [])} or {start},
+        status if status in (IDLE, LOST, ENDED) else IDLE,
+    ))
+    t = data.get("transform", {})
+    item.setRotation(float(t.get("rotation", 0)))
+    item.setScale(float(t.get("scale", 1)))
+    if data.get("id"):
+        item.uid = str(data["id"])
+    return item, start
 
 
 def load(path) -> dict:
