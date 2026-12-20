@@ -20,6 +20,9 @@ análisis empezado en el iPad se puede terminar en el ordenador y al revés.
   cancelarlo); descriptores en botones, desplegable o número; posición en el campo.
 - **Eventos**: lista filtrable, ajustar el inicio y el final a la posición actual, ver un
   clip o reproducir seguidos todos los eventos de una categoría.
+- **Dos modos de trabajo** en el panel lateral, **Estadísticas** (tablero y eventos) y
+  **Dibujo** (herramientas y estilo), que se alternan con el selector de arriba del
+  panel. Cada vídeo se abre en Estadísticas.
 - **Dibujos**: lápiz, flecha, flecha curva, línea, curva, rectángulo, elipse, polígono,
   foco, foco libre, texto, distancia, ángulo, área y calibración en metros. Cada dibujo
   tiene su color, grosor, línea discontinua, relleno, tamaño de texto y tiempo en
@@ -27,7 +30,9 @@ análisis empezado en el iPad se puede terminar en el ordenador y al revés.
 - **Deshacer y rehacer**, y guardado automático en el servidor.
 - **Exportar** los eventos a CSV o el informe a Excel (se descargan en Archivos).
 - Con un **teclado externo**: espacio (reproducir o pausar), ← → (fotograma), Mayús+← →
-  (salto), ⌘Z / ⌘⇧Z (deshacer / rehacer), Supr (borrar) y las teclas del tablero.
+  (salto), ⌘Z / ⌘⇧Z (deshacer / rehacer), Supr (borrar), Tab (cambiar entre Estadísticas y
+  Dibujo; se puede cambiar en Más opciones → Ajustes del análisis) y las teclas del
+  tablero, que solo funcionan en modo Estadísticas.
 
 Por ahora solo están en la aplicación de escritorio el editor de tableros, el
 seguimiento automático de jugadores, la exportación de clips de vídeo y el informe PDF.
