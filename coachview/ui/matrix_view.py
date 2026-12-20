@@ -1,4 +1,5 @@
-"""Event matrix: categories × descriptor values, each cell opens a playlist."""
+"""Event matrix: categories × descriptor values; each cell opens a playlist of its clips,
+and its events can be deleted (after confirming)."""
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
@@ -8,6 +9,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -15,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import stats
+from ..models.event import format_time
 
 ALL = "__all__"
 TOTAL = "Total"
@@ -48,13 +53,21 @@ class MatrixWidget(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.cellClicked.connect(self._on_cell)
-        self.table.setToolTip("Haz clic en una celda para crear una lista de reproducción con sus clips")
+        self.table.setToolTip("Haz clic en una celda para crear una lista de reproducción con sus clips · "
+                              "clic derecho o Supr para eliminar sus eventos")
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        self.table.currentCellChanged.connect(lambda *_: self._update_delete_button())
+        self.delete_button = QPushButton("Eliminar eventos…")
+        self.delete_button.setToolTip("Eliminar los eventos de la celda seleccionada (pide confirmación)")
+        self.delete_button.clicked.connect(self.delete_selected)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Columnas:"))
         top.addWidget(self.columns_combo)
         top.addStretch(1)
         top.addWidget(QLabel("<small>Clic en una celda → lista de clips</small>"))
+        top.addWidget(self.delete_button)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.addLayout(top)
@@ -123,8 +136,65 @@ class MatrixWidget(QWidget):
         for c, column in enumerate(columns, start=1):
             found = [e for e in events if stats.matches(e, column)]
             put(last, c, found, column_label(column), emphasize=True)
+        self._update_delete_button()
 
     def _on_cell(self, row, column):
         cell = self._cells.get((row, column))
         if cell:
             self.playlistRequested.emit(*cell)
+
+    # --- deleting -------------------------------------------------------------
+
+    def selected_cell(self):
+        """(title, event ids) of the selected cell, or None if it is empty or nothing is selected."""
+        return self._cells.get((self.table.currentRow(), self.table.currentColumn()))
+
+    def has_focus(self) -> bool:
+        return self.table.hasFocus()
+
+    def _update_delete_button(self):
+        cell = self.selected_cell()
+        self.delete_button.setEnabled(cell is not None)
+        self.delete_button.setText(f"Eliminar {len(cell[1])} eventos…" if cell and len(cell[1]) > 1
+                                   else "Eliminar evento…" if cell else "Eliminar eventos…")
+
+    def _context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        cell = self._cells.get((index.row(), index.column())) if index.isValid() else None
+        if cell is None:
+            return
+        self.table.setCurrentCell(index.row(), index.column())
+        title, ids = cell
+        menu = QMenu(self)
+        menu.addAction(f"Lista de clips ({len(ids)})", lambda: self.playlistRequested.emit(title, ids))
+        menu.addSeparator()
+        menu.addAction("Eliminar evento…" if len(ids) == 1 else f"Eliminar {len(ids)} eventos…",
+                       lambda: self.delete_cell(title, ids))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def delete_selected(self):
+        cell = self.selected_cell()
+        if cell is not None:
+            self.delete_cell(*cell)
+
+    def delete_cell(self, title, ids):
+        """Delete the events of a cell after confirming (one undo step)."""
+        events = [e for e in (self.manager.event(i) for i in ids) if e is not None]
+        if not events:
+            return
+        count = len(events)
+        question = (f"¿Eliminar el evento «{events[0].category}» de {format_time(events[0].start_ms)}?" if count == 1
+                    else f"¿Eliminar los {count} eventos de «{title}»?")
+        box = QMessageBox(QMessageBox.Warning, "Eliminar eventos", question,
+                          QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.button(QMessageBox.Yes).setText("Eliminar" if count == 1 else f"Eliminar {count}")
+        box.setDefaultButton(QMessageBox.Cancel)
+        box.setInformativeText("Puedes recuperarlos con Deshacer (Ctrl+Z).")
+        listed = sorted(events, key=lambda e: e.start_ms)
+        lines = [f"{format_time(e.start_ms)}  {e.category}" for e in listed[:30]]
+        if count > 30:
+            lines.append(f"… y {count - 30} más")
+        if count > 1:
+            box.setDetailedText("\n".join(lines))
+        if box.exec() == QMessageBox.Yes:
+            self.manager.remove([e.id for e in events])

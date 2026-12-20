@@ -520,6 +520,7 @@ class MainWindow(QMainWindow):
         self.event_list.setEndRequested.connect(lambda i: self._set_event_bound(i, start=False))
 
         self.matrix.playlistRequested.connect(self.show_playlist)
+        self.matrix.table.currentCellChanged.connect(lambda *_: self._update_edit_actions())
         self.playlist.playRequested.connect(self.player.play_clips)
         self.playlist.stopRequested.connect(self._stop_playlist)
         self.playlist.before_spin.valueChanged.connect(lambda _: self._mark_extra_dirty())
@@ -1191,6 +1192,8 @@ class MainWindow(QMainWindow):
             self.events.remove(self.event_list.selected_ids())
         elif self.drawing_list.has_focus() and self.drawing_list.selected_drawings():
             self.drawing_list.delete_selected()
+        elif self.matrix.has_focus() and self.matrix.selected_cell():
+            self.matrix.delete_selected()  # asks for confirmation
         else:
             self.view.delete_selected()
 
@@ -1558,7 +1561,8 @@ class MainWindow(QMainWindow):
 
     def _update_edit_actions(self):
         editing = self.view.drawing_enabled()
-        self.delete_action.setEnabled(bool(self.view.selected_annotations()) or bool(self.event_list.selected_ids()))
+        self.delete_action.setEnabled(bool(self.view.selected_annotations()) or bool(self.event_list.selected_ids())
+                                      or self.matrix.selected_cell() is not None)
         self.clear_frame_action.setEnabled(editing and self.view.current_frame_has_drawings())
         has_track = editing and bool(self.view.selected_tracks())
         self.end_track_action.setEnabled(editing and bool(self.view.selected_annotations()))
