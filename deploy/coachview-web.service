@@ -1,0 +1,23 @@
+# Servicio systemd para arrancar CoachView web al encender la Raspberry Pi.
+# Instalación (ajusta usuario, rutas y contraseña):
+#   sudo cp deploy/coachview-web.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now coachview-web
+#   journalctl -u coachview-web -f        # ver el registro
+
+[Unit]
+Description=CoachView (servidor web para iPad)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/CoachView
+Environment=COACHVIEW_PASSWORD=cambia-esta-contraseña
+# Carpeta de los vídeos subidos (por ejemplo, un disco USB montado en /mnt/videos)
+#Environment=COACHVIEW_MEDIA=/mnt/videos
+ExecStart=/home/pi/CoachView/.venv/bin/python -m coachview.web --port 8000
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
