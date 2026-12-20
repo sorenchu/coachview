@@ -40,6 +40,7 @@ const PATHS = {
   list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   dot: "M12 8a4 4 0 100 8 4 4 0 000-8z",
+  stats: "M5 20V11M12 20V4M19 20v-6",
 };
 
 export function icon(name, size = 22) {

@@ -117,6 +117,21 @@ export const prefs = {
   },
 };
 
+// --- keyboard ---------------------------------------------------------------------
+
+/** Name stored for a key press: letters upper-cased ("D"), others as the browser names them ("Tab", "F2"). */
+export function normalizeKey(event) {
+  const key = event.key;
+  if (!key || key === "Unidentified" || key === "Dead") return "";
+  return key.length === 1 ? key.toUpperCase() : key;
+}
+
+const KEY_LABELS = { " ": "Espacio", Escape: "Esc", ArrowLeft: "←", ArrowRight: "→", ArrowUp: "↑", ArrowDown: "↓", Backspace: "⌫", Delete: "Supr", Enter: "Intro" };
+
+export function keyLabel(key) {
+  return KEY_LABELS[key] || key;
+}
+
 // --- feedback -------------------------------------------------------------------
 
 let toastTimer = null;
@@ -152,6 +167,8 @@ export function dialog({ title, message, fields = [], ok = "Aceptar", cancel = "
         } else if (f.type === "textarea") {
           input = el("textarea", { name: f.name, rows: 3, placeholder: f.placeholder });
           input.value = f.value ?? "";
+        } else if (f.type === "key") {
+          return keyField(f, inputs);
         } else if (f.type === "checkbox") {
           input = el("input", { type: "checkbox", name: f.name, checked: !!f.value });
           inputs[f.name] = input;
@@ -192,6 +209,46 @@ export function dialog({ title, message, fields = [], ok = "Aceptar", cancel = "
     if (first) setTimeout(() => { first.focus(); if (first.select) first.select(); }, 30);
     else form.querySelector("button[type=submit]").focus();
   });
+}
+
+/**
+ * Dialog field that captures one key press. Extra field options: `help` (text under it),
+ * `reset` (default key) and `validate(key)` returning an error message or null.
+ */
+function keyField(f, inputs) {
+  const button = el("button", { type: "button", class: "key-capture", value: f.value || "" });
+  const error = el("div", { class: "field-error hidden" });
+  let capturing = false;
+  const show = () => {
+    button.replaceChildren(
+      el("kbd", {}, keyLabel(button.value) || "—"),
+      el("span", { class: "muted" }, capturing ? "Pulsa una tecla…" : "Toca y pulsa otra tecla"));
+    button.classList.toggle("capturing", capturing);
+  };
+  const setError = (text) => { error.textContent = text || ""; error.classList.toggle("hidden", !text); };
+  button.addEventListener("click", () => { capturing = !capturing; setError(null); show(); });
+  button.addEventListener("blur", () => { capturing = false; show(); });
+  button.addEventListener("keydown", (event) => {
+    if (!capturing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") { capturing = false; show(); return; }
+    if (event.metaKey || event.ctrlKey || event.altKey) { setError("Usa una tecla sola, sin ⌘, Ctrl ni Alt."); return; }
+    const key = normalizeKey(event);
+    if (!key || ["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(key)) return;
+    const problem = f.validate ? f.validate(key) : null;
+    if (problem) { setError(problem); return; }
+    button.value = key;
+    capturing = false;
+    show();
+  });
+  show();
+  inputs[f.name] = button;
+  const row = el("div", { class: "key-row" }, button,
+    f.reset ? el("button", { type: "button", class: "btn", onclick: () => { button.value = f.reset; setError(null); show(); } }, "Restablecer") : null);
+  return el("div", { class: "field key-field" },
+    el("span", { class: "key-field-title" }, f.label),
+    f.help ? el("span", {}, f.help) : null, row, error);
 }
 
 export async function confirmDialog(title, message, ok = "Aceptar", danger = false) {

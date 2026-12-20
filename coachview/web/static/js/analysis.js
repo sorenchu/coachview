@@ -15,7 +15,7 @@ import { Overlay } from "./overlay.js";
 import { Player } from "./player.js";
 import { Timeline } from "./timeline.js";
 import { TOOLS, ToolController } from "./tools.js";
-import { debounce, dialog, el, fill, formatTime, menu, prefs, toast } from "./util.js";
+import { debounce, dialog, el, fill, formatTime, keyLabel, menu, normalizeKey, prefs, toast } from "./util.js";
 
 const COLORS = ["#ff3b30", "#ffcc00", "#ffffff", "#0a84ff", "#34c759", "#ff9500", "#af52de", "#000000"];
 const WIDTHS = [2, 4, 6, 9];
@@ -27,6 +27,10 @@ const HOLDS = [
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
 const UNDO_LIMIT = 100;
 const SAVE_DELAY_MS = 1500;
+
+const DEFAULT_MODE_KEY = "Tab";
+/** Keys the analysis view already uses, so they cannot be the mode shortcut. */
+const RESERVED_KEYS = new Set([" ", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Escape", "Enter", "Backspace", "Delete"]);
 
 const DEFAULT_STYLE = { color: "#ff3b30", width: 4, dashed: false, filled: false, font_size: 28, hold_ms: 3000 };
 
@@ -76,27 +80,31 @@ export class AnalysisView {
     this.svgNode.classList.add("overlay");
     this.videoBox = el("div", { class: "video-box" }, this.videoNode, this.svgNode);
     this.hintNode = el("div", { class: "draw-hint hidden" });
+    this.modeHint = el("div", { class: "draw-hint mode-hint" });
     this.clipBanner = el("div", { class: "clip-banner hidden" });
     this.loadingNode = el("div", { class: "stage-message hidden" });
-    this.stage = el("div", { class: "stage" }, this.videoBox, this.hintNode, this.clipBanner, this.loadingNode);
+    this.stage = el("div", { class: "stage" }, this.videoBox, this.hintNode, this.modeHint, this.clipBanner, this.loadingNode);
     new ResizeObserver(() => this.fitVideo()).observe(this.stage);
 
-    // Drawing toolbar
+    // Drawing pane (right panel, "Dibujo" mode)
     this.toolButtons = new Map();
-    const toolRow = el("div", { class: "tool-row" }, ...TOOLS.map((t) => {
+    const toolGrid = el("div", { class: "tool-grid" }, ...TOOLS.map((t) => {
       const b = el("button", { class: "tool", title: t.label, onclick: () => this.setTool(t.id) }, icon(t.icon), el("span", {}, t.label));
       this.toolButtons.set(t.id, b);
       return b;
     }));
-    this.styleRow = el("div", { class: "style-row" });
-    this.drawbar = el("div", { class: "drawbar hidden" }, toolRow, this.styleRow);
+    this.styleRow = el("div", { class: "style-panel" });
+    this.selectionBar = el("div", { class: "selection-bar" });
+    this.drawPane = el("div", { class: "draw-pane hidden" },
+      el("div", { class: "pane-label" }, "Herramienta"), toolGrid,
+      el("div", { class: "pane-label" }, "Estilo"), this.styleRow,
+      el("div", { class: "spacer" }), this.selectionBar);
 
     // Transport
     this.playButton = el("button", { class: "icon-btn big", title: "Reproducir / pausa (espacio)", onclick: () => this.player.toggle() }, icon("play", 28));
     this.timeNode = el("div", { class: "time" });
     this.speedButton = el("button", { class: "btn small", title: "Velocidad", onclick: () => this.cycleSpeed() }, "1×");
     this.soundButton = el("button", { class: "icon-btn", title: "Sonido", onclick: () => this.toggleMute() }, icon("sound"));
-    this.drawButton = el("button", { class: "btn draw-toggle", onclick: () => this.setDrawMode(!this.drawMode) }, icon("draw"), el("span", {}, "Dibujar"));
     const seekStep = () => (prefs.get("seek_step_s", 5) || 5) * 1000;
     const transport = el("div", { class: "transport" },
       el("div", { class: "transport-buttons" },
@@ -105,7 +113,7 @@ export class AnalysisView {
         this.playButton,
         el("button", { class: "icon-btn", title: "Fotograma siguiente (→)", onclick: () => this.player.step(1) }, icon("stepfwd")),
         el("button", { class: "icon-btn", title: "Avanzar (Mayús+→)", onclick: () => this.player.seekRelative(seekStep()) }, icon("forward")),
-        this.timeNode, el("div", { class: "spacer" }), this.speedButton, this.soundButton, this.drawButton),
+        this.timeNode, el("div", { class: "spacer" }), this.speedButton, this.soundButton),
       el("div", { class: "timeline" }));
     this.timeline = new Timeline(transport.querySelector(".timeline"), (ms, final) => {
       this.player.stopClips();
@@ -120,9 +128,16 @@ export class AnalysisView {
     };
     this.dashboardBox = el("div", { class: "tab-panel dashboard-panel" });
     this.eventsBox = el("div", { class: "tab-panel events-panel hidden" });
-    this.sidebar = el("aside", { class: "sidebar" },
+    this.modeButtons = {
+      stats: el("button", { class: "mode-btn stats active", "aria-pressed": "true", onclick: () => this.setDrawMode(false) }, icon("stats"), el("span", {}, "Estadísticas")),
+      draw: el("button", { class: "mode-btn draw", "aria-pressed": "false", onclick: () => this.setDrawMode(true) }, icon("draw"), el("span", {}, "Dibujo")),
+    };
+    this.statsPane = el("div", { class: "stats-pane" },
       el("div", { class: "tabs" }, this.tabButtons.dashboard, this.tabButtons.events), this.eventBar,
       this.dashboardBox, this.eventsBox);
+    this.sidebar = el("aside", { class: "sidebar" },
+      el("div", { class: "mode-switch", role: "group", "aria-label": "Modo de trabajo" }, this.modeButtons.stats, this.modeButtons.draw),
+      this.statsPane, this.drawPane);
     this.panel = new DashboardPanel(this.dashboardBox, {
       onEvent: (element) => this.tag(element),
       onCancelRecording: (element) => this.cancelRecording(element),
@@ -132,7 +147,7 @@ export class AnalysisView {
     this.buildEventsPanel();
 
     r.append(header, el("div", { class: "workspace" },
-      el("div", { class: "stage-col" }, this.stage, this.drawbar, transport), this.sidebar));
+      el("div", { class: "stage-col" }, this.stage, transport), this.sidebar));
 
     // Player and overlay
     this.player = new Player(this.videoNode);
@@ -146,6 +161,7 @@ export class AnalysisView {
     this.videoNode.addEventListener("click", () => { if (!this.drawMode) this.player.toggle(); });
     this.bindOverlayPointer();
     this.renderStyleRow();
+    this.renderModeHint();
   }
 
   buildEventsPanel() {
@@ -220,6 +236,7 @@ export class AnalysisView {
     }
     this.panel.setDashboard(doc.dashboard);
     this.refresh();
+    this.renderModeHint(); // a video always opens in stats mode (reset() leaves drawing mode)
     this.setSaveState("saved");
     api.opened(video.id).catch(() => {});
   }
@@ -681,13 +698,36 @@ export class AnalysisView {
       this.tools?.cancel();
       this.selectedDrawingId = null;
     }
-    this.drawbar.classList.toggle("hidden", !on);
+    this.statsPane.classList.toggle("hidden", on);
+    this.drawPane.classList.toggle("hidden", !on);
+    for (const [mode, button] of Object.entries(this.modeButtons)) {
+      const active = (mode === "draw") === on;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
     this.hintNode.classList.toggle("hidden", !on);
     this.svgNode.classList.toggle("drawing", on);
-    this.drawButton.classList.toggle("active", on);
     if (on) this.setTool(this.tools.tool === "select" ? prefs.get("tool", "arrow") : this.tools.tool);
+    else this.panel.fit();
+    this.renderStyleRow();
+    this.renderModeHint();
     this.renderOverlay(true);
-    requestAnimationFrame(() => this.fitVideo());
+  }
+
+  modeKey() {
+    return prefs.get("mode_key", DEFAULT_MODE_KEY) || DEFAULT_MODE_KEY;
+  }
+
+  keyChip() {
+    return el("kbd", { class: "key-chip" }, keyLabel(this.modeKey()));
+  }
+
+  /** Stats-mode banner on the video; in drawing mode the tool hint (`hintNode`) takes its place. */
+  renderModeHint() {
+    this.modeHint.classList.toggle("hidden", this.drawMode || !this.doc);
+    this.modeHint.replaceChildren(el("span", { class: "mode-dot stats" }),
+      el("span", {}, "Modo estadísticas · Toca el tablero o pulsa sus teclas"),
+      this.keyChip(), el("span", { class: "muted" }, "Dibujo"));
   }
 
   setTool(tool) {
@@ -773,8 +813,9 @@ export class AnalysisView {
       changed: () => view.changed(),
       render: () => view.renderOverlay(true),
       hint: (text, buttons) => {
-        view.hintNode.replaceChildren(el("span", {}, text),
-          ...buttons.map((b) => el("button", { class: "btn small", onclick: b.action }, b.label)));
+        view.hintNode.replaceChildren(el("span", { class: "mode-dot draw" }), el("span", {}, text),
+          ...buttons.map((b) => el("button", { class: "btn small", onclick: b.action }, b.label)),
+          view.keyChip(), el("span", { class: "muted" }, "Estadísticas"));
       },
     };
   }
@@ -824,31 +865,32 @@ export class AnalysisView {
     const selected = this.drawMode ? this.selectedDrawing() : null;
     const style = selected ? selected.style : this.style;
     const set = (changes) => this.setStyle(changes);
-    const row = [];
-    row.push(el("div", { class: "swatches" }, ...COLORS.map((c) => el("button", {
-      class: `swatch${style.color?.toLowerCase() === c ? " active" : ""}`, style: { background: c }, title: c,
-      onclick: () => set({ color: c }),
-    }))));
-    row.push(el("div", { class: "seg" }, ...WIDTHS.map((w) => el("button", {
-      class: `seg-btn${style.width === w ? " active" : ""}`, title: `Grosor ${w}`, onclick: () => set({ width: w }),
-    }, el("span", { class: "width-dot", style: { height: `${w + 1}px` } })))));
-    row.push(el("div", { class: "seg" },
-      el("button", { class: `seg-btn${style.dashed ? " active" : ""}`, title: "Línea discontinua", onclick: () => set({ dashed: !style.dashed }) }, "┅"),
-      el("button", { class: `seg-btn${style.filled ? " active" : ""}`, title: "Relleno", onclick: () => set({ filled: !style.filled }) }, "◼")));
-    row.push(el("div", { class: "seg" }, ...FONT_SIZES.map(([size, label]) => el("button", {
-      class: `seg-btn${style.font_size === size ? " active" : ""}`, title: `Texto ${label}`, onclick: () => set({ font_size: size }),
-    }, label))));
+    const line = (label, control) => el("div", { class: "style-line" }, el("span", { class: "style-label" }, label), control);
     const hold = el("select", { class: "hold", title: "Tiempo en pantalla", onchange: () => set({ hold_ms: Number(hold.value) }) },
-      ...HOLDS.map(([value, label]) => el("option", { value, selected: value === style.hold_ms }, `⏱ ${label}`)));
+      ...HOLDS.map(([value, label]) => el("option", { value, selected: value === style.hold_ms }, label)));
     if (!HOLDS.some(([v]) => v === style.hold_ms)) {
-      hold.append(el("option", { value: style.hold_ms, selected: true }, `⏱ ${(style.hold_ms / 1000).toFixed(1)} s`));
+      hold.append(el("option", { value: style.hold_ms, selected: true }, `${(style.hold_ms / 1000).toFixed(1)} s`));
     }
-    row.push(hold);
-    row.push(el("div", { class: "spacer" }));
-    if (selected) {
-      row.push(el("button", { class: "btn small danger", onclick: () => this.deleteDrawing(selected.id) }, icon("trash", 16), " Borrar"));
-    }
-    this.styleRow.replaceChildren(...row);
+    this.styleRow.replaceChildren(
+      el("div", { class: "swatches" }, ...COLORS.map((c) => el("button", {
+        class: `swatch${style.color?.toLowerCase() === c ? " active" : ""}`, style: { background: c }, title: c, "aria-label": `Color ${c}`,
+        onclick: () => set({ color: c }),
+      }))),
+      el("div", { class: "style-grid" },
+        line("Grosor", el("div", { class: "seg" }, ...WIDTHS.map((w) => el("button", {
+          class: `seg-btn${style.width === w ? " active" : ""}`, title: `Grosor ${w}`, onclick: () => set({ width: w }),
+        }, el("span", { class: "width-dot", style: { height: `${w + 1}px` } }))))),
+        line("Trazo", el("div", { class: "seg" },
+          el("button", { class: `seg-btn${style.dashed ? " active" : ""}`, onclick: () => set({ dashed: !style.dashed }) }, "Discontinuo"),
+          el("button", { class: `seg-btn${style.filled ? " active" : ""}`, onclick: () => set({ filled: !style.filled }) }, "Relleno"))),
+        line("Texto", el("div", { class: "seg" }, ...FONT_SIZES.map(([size, label]) => el("button", {
+          class: `seg-btn${style.font_size === size ? " active" : ""}`, title: `Texto ${label}`, onclick: () => set({ font_size: size }),
+        }, label)))),
+        line("En pantalla", hold)));
+    this.selectionBar.replaceChildren(...(selected
+      ? [el("span", { class: "selection-text" }, "Seleccionado: ", el("strong", {}, KIND_NAMES[selected.type] || "dibujo")),
+        el("button", { class: "btn small danger", onclick: () => this.deleteDrawing(selected.id) }, icon("trash", 16), " Borrar")]
+      : [el("span", { class: "selection-text muted" }, "Usa «Seleccionar» y toca un dibujo para editarlo o borrarlo")]));
   }
 
   setStyle(changes) {
@@ -933,9 +975,16 @@ export class AnalysisView {
         { name: "after", label: "Clip de eventos puntuales: segundos después", type: "number", step: "0.5", min: "0", value: s.point_after_ms / 1000, inputmode: "decimal" },
         { name: "seek", label: "Salto de los botones ⏪ ⏩ (segundos)", type: "number", step: "1", min: "1", value: prefs.get("seek_step_s", 5), inputmode: "decimal" },
         { name: "pause", label: "Pausar el vídeo al etiquetar", type: "checkbox", value: prefs.get("pause_on_tag", true) },
+        { name: "modeKey", label: "Atajo para cambiar de modo", type: "key", value: this.modeKey(), reset: DEFAULT_MODE_KEY,
+          help: "Alterna entre Estadísticas y Dibujo con el teclado del iPad.", validate: (key) => this.modeKeyProblem(key) },
       ],
     });
     if (!result) return;
+    if (result.modeKey && result.modeKey !== this.modeKey()) {
+      prefs.set("mode_key", result.modeKey);
+      this.renderModeHint();
+      if (this.drawMode) this.tools.setTool(this.tools.tool); // refreshes the tool hint with the new key
+    }
     const num = (v, fallback) => { const n = parseFloat(String(v).replace(",", ".")); return Number.isFinite(n) && n >= 0 ? n : fallback; };
     prefs.set("seek_step_s", num(result.seek, 5) || 5);
     prefs.set("pause_on_tag", result.pause);
@@ -945,6 +994,13 @@ export class AnalysisView {
         this.doc.settings = { ...s, point_before_ms: before, point_after_ms: after };
       });
     }
+  }
+
+  modeKeyProblem(key) {
+    if (RESERVED_KEYS.has(key)) return `${keyLabel(key)} ya se usa para controlar el vídeo o los eventos.`;
+    const taken = this.panel.hotkeys().find((b) => b.key === key);
+    if (taken) return `${keyLabel(key)} ya es la tecla de «${taken.option ? `${taken.element.label}: ${taken.option}` : taken.element.label}» en el tablero.`;
+    return null;
   }
 
   // =============================================================================== keyboard
@@ -957,6 +1013,11 @@ export class AnalysisView {
     if (mod && key.toLowerCase() === "z") { event.preventDefault(); if (event.shiftKey) this.redo(); else this.undo(); return; }
     if (mod && key.toLowerCase() === "y") { event.preventDefault(); this.redo(); return; }
     if (mod || event.altKey) return;
+    if (normalizeKey(event) === this.modeKey() && !this.tools.busy()) {
+      event.preventDefault();
+      this.setDrawMode(!this.drawMode);
+      return;
+    }
     const seekStep = (prefs.get("seek_step_s", 5) || 5) * 1000;
     if (key === " ") { event.preventDefault(); this.player.toggle(); return; }
     if (key === "ArrowLeft") { event.preventDefault(); if (event.shiftKey) this.player.seekRelative(-seekStep); else this.player.step(-1); return; }
@@ -964,8 +1025,7 @@ export class AnalysisView {
     if (key === "Escape") {
       if (this.tools.busy()) this.tools.cancel();
       else if (this.selectedDrawingId) this.selectDrawing(null);
-      else if (this.drawMode) this.setDrawMode(false);
-      else this.selectEvent(null);
+      else if (!this.drawMode) this.selectEvent(null);
       return;
     }
     if (key === "Enter" && this.tools.state?.points) { this.tools.finishPolygon(); return; }
@@ -976,6 +1036,7 @@ export class AnalysisView {
       else if (this.selectedEventId) this.deleteEvent(this.selectedEventId);
       return;
     }
+    if (this.drawMode) return; // the dashboard's keys only work in stats mode
     const upper = key.length === 1 ? key.toUpperCase() : key;
     for (const binding of this.panel.hotkeys()) {
       if (binding.key !== upper) continue;
