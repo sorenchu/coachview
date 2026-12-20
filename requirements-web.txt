@@ -1,0 +1,7 @@
+# Servidor web para usar CoachView desde un iPad (p. ej. en una Raspberry Pi).
+# No necesita PySide6. Además hace falta ffmpeg/ffprobe en el PATH (sudo apt install ffmpeg).
+starlette>=0.40
+uvicorn>=0.30
+# Opcional: exportación del informe a Excel con gráficos (sin ellas, el CSV sigue funcionando)
+openpyxl>=3.1
+matplotlib>=3.8
