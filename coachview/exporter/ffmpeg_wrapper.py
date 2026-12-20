@@ -11,8 +11,6 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, Signal
-
 
 def find_ffmpeg(custom=""):
     """(ffmpeg, ffprobe) executables; `custom` is a configured ffmpeg path (ffprobe is looked up next to it)."""
@@ -24,12 +22,23 @@ def find_ffmpeg(custom=""):
     return shutil.which("ffmpeg"), shutil.which("ffprobe")
 
 
+def _rate(value) -> float:
+    """"30000/1001" -> 29.97; 0 when unknown."""
+    try:
+        num, _, den = str(value).partition("/")
+        return float(num) / float(den or 1)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
 def probe(src, ffprobe="ffprobe") -> dict:
-    """{"duration_ms", "width", "height"} of a video (empty dict if ffprobe fails)."""
+    """{"duration_ms", "width", "height", "fps", "codec", "container"} of a video
+    (only the keys ffprobe could tell; empty dict if it fails)."""
     try:
         result = subprocess.run(
             [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
-             "stream=width,height:format=duration", "-of", "json", str(src)],
+             "stream=width,height,codec_name,avg_frame_rate,r_frame_rate:format=duration,format_name",
+             "-of", "json", str(src)],
             capture_output=True, text=True, timeout=30)
         data = json.loads(result.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
@@ -38,8 +47,16 @@ def probe(src, ffprobe="ffprobe") -> dict:
     stream = (data.get("streams") or [{}])[0]
     if stream.get("width"):
         info["width"], info["height"] = int(stream["width"]), int(stream["height"])
+    fps = _rate(stream.get("avg_frame_rate")) or _rate(stream.get("r_frame_rate"))
+    if 0 < fps < 1000:
+        info["fps"] = round(fps, 4)
+    if stream.get("codec_name"):
+        info["codec"] = stream["codec_name"]
+    fmt = data.get("format") or {}
+    if fmt.get("format_name"):
+        info["container"] = fmt["format_name"]
     try:
-        info["duration_ms"] = round(float(data["format"]["duration"]) * 1000)
+        info["duration_ms"] = round(float(fmt["duration"]) * 1000)
     except (KeyError, TypeError, ValueError):
         pass
     return info
@@ -181,77 +198,3 @@ def build_segments_command(src, segments, output, audio, ffmpeg="ffmpeg", crf=20
     cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", str(output)]
     return cmd
-
-
-class ClipExporter(QObject):
-    """Runs the export in the background and reports progress (0..1)."""
-
-    progress = Signal(float)
-    finished = Signal(bool, str)  # success, message
-
-    def __init__(self, parent=None, ffmpeg_path="", crf=20, preset="veryfast"):
-        super().__init__(parent)
-        self.ffmpeg_path = ffmpeg_path
-        self.crf = crf
-        self.preset = preset
-        self.process = None
-        self._total_us = 1
-        self._log = []
-        self._cancelled = False
-
-    def start(self, src, clips, output):
-        """Join plain clips [(start_ms, end_ms)]."""
-        self.start_segments(src, [Segment(s, e) for s, e in clips if e > s], output)
-
-    def start_segments(self, src, segments, output):
-        ffmpeg, ffprobe = find_ffmpeg(self.ffmpeg_path)
-        if not ffmpeg:
-            self.finished.emit(False, "No se encontró ffmpeg. Instálalo (p. ej. «sudo apt install ffmpeg») "
-                                      "o indica su ruta en Preferencias → Exportación.")
-            return
-        segments = [seg for seg in segments if seg.duration_ms > 0]
-        if not segments:
-            self.finished.emit(False, "Los clips seleccionados no tienen duración.")
-            return
-        audio = probe_audio(src, ffprobe) if ffprobe else None
-        cmd = build_segments_command(src, segments, output, audio, ffmpeg, self.crf, self.preset)
-        self._total_us = max(1, sum(seg.duration_ms for seg in segments) * 1000)
-        self._output = output
-        self._log = []
-        self._cancelled = False
-        self.process = QProcess(self)
-        self.process.readyReadStandardOutput.connect(self._read_progress)
-        self.process.readyReadStandardError.connect(self._read_errors)
-        self.process.finished.connect(self._on_finished)
-        self.process.errorOccurred.connect(self._on_error)
-        self.process.start(cmd[0], cmd[1:])
-
-    def cancel(self):
-        if self.process and self.process.state() != QProcess.NotRunning:
-            self._cancelled = True
-            self.process.kill()
-
-    def _read_progress(self):
-        text = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
-        for line in text.splitlines():
-            key, _, value = line.partition("=")
-            if key == "out_time_us" and value.strip().isdigit():
-                self.progress.emit(min(1.0, int(value) / self._total_us))
-
-    def _read_errors(self):
-        text = bytes(self.process.readAllStandardError()).decode(errors="replace")
-        self._log = (self._log + text.splitlines())[-30:]
-
-    def _on_error(self, error):
-        if error == QProcess.FailedToStart:
-            self.finished.emit(False, "No se pudo iniciar ffmpeg.")
-
-    def _on_finished(self, code, status):
-        if self._cancelled:
-            self.finished.emit(False, "Exportación cancelada.")
-        elif code == 0 and status == QProcess.NormalExit:
-            self.progress.emit(1.0)
-            self.finished.emit(True, f"Vídeo exportado en {self._output}")
-        else:
-            details = "\n".join(self._log[-8:])
-            self.finished.emit(False, f"ffmpeg terminó con error ({code}).\n\n{details}")

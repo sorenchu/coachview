@@ -6,7 +6,6 @@ drawing coordinates are in video pixels (origin at the top-left of the frame).
 Version 1 files (annotations only) are still readable.
 """
 
-import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,19 +29,19 @@ from .annotations import (
     TRACKING,
     TrackMixin,
 )
-from ..models.dashboard import Dashboard, DashboardError
-from ..models.event import Event
-
-FORMAT = "coachview-annotations"
-VERSION = 2
-REFERENCE_HEIGHT = 720
-SIDECAR_SUFFIX = ".coachview.json"
-
-
-def sidecar_path(video_path) -> Path:
-    """Default annotations file stored next to the video."""
-    video_path = Path(video_path)
-    return video_path.with_name(video_path.name + SIDECAR_SUFFIX)
+# The Qt-free part of the format lives in models.analysis; re-exported for existing callers.
+from ..models.analysis import (  # noqa: F401
+    FORMAT,
+    REFERENCE_HEIGHT,
+    SIDECAR_SUFFIX,
+    VERSION,
+    FormatError,
+    dashboard_from_document,
+    events_from_document,
+    load,
+    save,
+    sidecar_path,
+)
 
 
 def _xy(p: QPointF):
@@ -142,15 +141,7 @@ def export_document(view, video_path, fps: float, duration_ms: int, events=None,
     }
 
 
-def save(path, document: dict):
-    Path(path).write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
 # --- import -----------------------------------------------------------------
-
-class FormatError(ValueError):
-    pass
-
 
 def style_from_dict(data: dict) -> Style:
     default = Style()
@@ -232,18 +223,6 @@ def _track_from_dict(data, kind, style, unit, frame_ms):
     return item, start
 
 
-def load(path) -> dict:
-    try:
-        document = json.loads(Path(path).read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise FormatError(f"JSON no válido: {exc}") from exc
-    if not isinstance(document, dict) or document.get("format") != FORMAT:
-        raise FormatError("no es un archivo de anotaciones de CoachView")
-    if document.get("version", 0) > VERSION:
-        raise FormatError(f"versión {document.get('version')} no soportada (máximo {VERSION})")
-    return document
-
-
 def import_document(view, document: dict, fps: float):
     """Replace the view's annotations with the document's.
 
@@ -266,24 +245,3 @@ def import_document(view, document: dict, fps: float):
         calibration = None
     view.replace_annotations(loaded, calibration)
     return skipped
-
-
-def events_from_document(document: dict):
-    """Return (events, skipped count)."""
-    events, skipped = [], 0
-    for data in document.get("events") or []:
-        try:
-            events.append(Event.from_dict(data))
-        except (KeyError, TypeError, ValueError):
-            skipped += 1
-    return events, skipped
-
-
-def dashboard_from_document(document: dict):
-    data = document.get("dashboard")
-    if not data:
-        return None
-    try:
-        return Dashboard.from_dict(data)
-    except (DashboardError, KeyError, TypeError, ValueError):
-        return None

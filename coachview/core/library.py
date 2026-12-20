@@ -15,8 +15,8 @@ from datetime import datetime
 from pathlib import Path
 
 from ..exporter.ffmpeg_wrapper import find_ffmpeg, make_thumbnail, probe
+from ..models import analysis
 from ..models.dashboard import Dashboard, DashboardError, default_dashboard
-from . import project_io
 
 
 class LibraryError(ValueError):
@@ -158,6 +158,7 @@ class VideoEntry:
     duration_ms: int = 0
     width: int = 0
     height: int = 0
+    fps: float = 0.0
     added: str = ""
     last_opened: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -174,7 +175,7 @@ class VideoEntry:
 
     @property
     def analysis_path(self) -> Path:
-        return project_io.sidecar_path(self.path)
+        return analysis.sidecar_path(self.path)
 
 
 EDITABLE_FIELDS = ("title", "date", "home", "away", "competition", "notes")
@@ -259,6 +260,7 @@ class VideoLibrary:
             info = probe(entry.path, ffprobe)
             entry.duration_ms = info.get("duration_ms", 0)
             entry.width, entry.height = info.get("width", 0), info.get("height", 0)
+            entry.fps = info.get("fps", 0.0)
         if ffmpeg:
             self.thumbnails.mkdir(parents=True, exist_ok=True)
             at = min(2.0, entry.duration_ms / 2000) if entry.duration_ms else 0

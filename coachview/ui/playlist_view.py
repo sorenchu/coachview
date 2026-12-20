@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.clip_export import FREEZE, NONE, drawings_in, plan
-from ..exporter.ffmpeg_wrapper import ClipExporter, merge_overlaps
+from ..exporter.clip_exporter import ClipExporter
+from ..exporter.ffmpeg_wrapper import merge_overlaps
 from .export_dialog import ExportDialog
 from ..models.event import format_time
 from .event_list import qualifiers_text, swatch

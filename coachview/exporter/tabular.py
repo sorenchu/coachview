@@ -7,7 +7,6 @@ from pathlib import Path
 from ..core import stats
 from ..models.pitch import PitchSpec
 from ..models.event import format_time
-from . import charts
 
 
 def pitch_spec(dashboard) -> PitchSpec:
@@ -116,6 +115,8 @@ def export_excel(path, events, dashboard=None, video_name=None):
 
 def report_charts(events, dashboard=None) -> list[bytes]:
     """PNG images: category bars, one pie per descriptor, and the heatmap if any positions."""
+    from . import charts  # matplotlib is only needed for charts, not for CSV
+
     images = []
     fig = charts.new_figure(7, max(2.5, 0.45 * len(stats.categories(events, dashboard)) + 1.2))
     charts.draw_bars(fig, stats.category_counts(events, dashboard), stats.category_colors(events))
