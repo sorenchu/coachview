@@ -1,17 +1,20 @@
-"""Drawing tool palette and style bar."""
+"""Drawing tools and style controls of the side panel's "Dibujo" mode."""
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
+    QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QMenu,
+    QSizePolicy,
     QSpinBox,
-    QToolBar,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -38,17 +41,12 @@ TOOL_INFO = {
     "area": ("Área", "Medir un área / cobertura", "M"),
 }
 
-# Palette layout: a tool id is a button; (title, icon, [tools]) is a button with a menu
-# that remembers the last tool used from it.
-PALETTE = [
-    "select",
-    None,
-    "pen", "line", "arrow",
-    ("Formas", "shapes", ["rect", "ellipse", "polygon"]),
-    ("Resaltar", "highlight", ["spotlight", "spotlight_polygon", "track", "track_spotlight"]),
-    "text",
-    None,
-    ("Medir", "measure", ["distance", "angle", "area", "calibrate"]),
+# Order of the tool grid (4 columns: select and freehand, shapes, highlights, text and measures).
+TOOL_ORDER = [
+    "select", "pen", "line", "arrow",
+    "rect", "ellipse", "polygon", "spotlight",
+    "spotlight_polygon", "track", "track_spotlight", "text",
+    "distance", "angle", "area", "calibrate",
 ]
 
 HOLD_CHOICES = [
@@ -66,11 +64,17 @@ DEFAULT_PRESETS = [
 ]
 
 
-def reserved_keys() -> set[str]:
-    """Keys the application already uses; dashboard hotkeys must avoid them."""
+DEFAULT_MODE_KEY = "Tab"
+
+
+def reserved_keys(mode_key: str = DEFAULT_MODE_KEY) -> set[str]:
+    """Keys the application already uses; dashboard hotkeys must avoid them.
+    `mode_key` is the configured shortcut that switches between statistics and drawing."""
     keys = {f"Shift+{info[2]}" for info in TOOL_INFO.values()}
     keys |= {"Space", "Left", "Right", "Shift+Left", "Shift+Right", "Del", "Backspace", "Esc", "Return",
              "Enter", "Tab"}
+    if mode_key:
+        keys.add(mode_key)
     return keys
 
 
@@ -83,29 +87,41 @@ def color_icon(color: QColor, size=18) -> QIcon:
     return QIcon(pixmap)
 
 
-class ToolsToolBar(QToolBar):
-    """Icon palette: the most used tools at hand, the rest grouped in menus."""
+class ToolGrid(QWidget):
+    """Every drawing tool as a button in a grid (the "Dibujo" mode of the side panel).
+
+    The Mayús+letra shortcuts live in `actions()`; the window adds them to itself so they also
+    work while this grid is hidden (choosing a tool then switches to drawing mode)."""
 
     toolChanged = Signal(str)
 
+    COLUMNS = 4
+
     def __init__(self, parent=None):
-        super().__init__("Herramientas", parent)
-        self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        self.setIconSize(QSize(28, 28))
+        super().__init__(parent)
         self.group = QActionGroup(self)
         self.group.setExclusive(True)
         self.actions_by_tool = {}
-        self._group_buttons = {}   # tool -> group button holding it
-        for entry in PALETTE:
-            if entry is None:
-                self.addSeparator()
-            elif isinstance(entry, str):
-                self.addAction(self._action(entry))
-            else:
-                self._add_group(*entry)
-        self.group.triggered.connect(self._on_triggered)
-        for button in self.findChildren(QToolButton):
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+        for index, tool in enumerate(TOOL_ORDER):
+            action = self._action(tool)
+            button = QToolButton(self)
+            button.setDefaultAction(action)
+            button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            button.setIconSize(QSize(24, 24))
+            button.setAutoRaise(True)
             button.setFocusPolicy(Qt.NoFocus)
+            # Ignored width: four columns always fit the panel; labels are short and set in a small font.
+            button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            button.setMinimumHeight(56)
+            font = button.font()
+            font.setPointSizeF(max(7.0, font.pointSizeF() * 0.85))
+            button.setFont(font)
+            button.setObjectName("toolButton")
+            grid.addWidget(button, index // self.COLUMNS, index % self.COLUMNS)
+        self.group.triggered.connect(lambda action: self.toolChanged.emit(action.data()))
 
     def _action(self, tool):
         name, tip, key = TOOL_INFO[tool]
@@ -118,113 +134,114 @@ class ToolsToolBar(QToolBar):
         self.actions_by_tool[tool] = action
         return action
 
-    def _add_group(self, title, icon, tools):
-        button = QToolButton(self)
-        button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        button.setPopupMode(QToolButton.MenuButtonPopup)
-        menu = QMenu(button)
-        for tool in tools:
-            menu.addAction(self._action(tool))
-            self._group_buttons[tool] = button
-        button.setMenu(menu)
-        button.setDefaultAction(self.actions_by_tool[tools[0]])
-        button.setToolTip(f"<b>{title}</b>: {', '.join(TOOL_INFO[t][0] for t in tools)}<br>"
-                          "Clic: última usada · flecha: elegir otra")
-        self.addWidget(button)
-
-    def _on_triggered(self, action):
-        tool = action.data()
-        button = self._group_buttons.get(tool)
-        if button is not None:
-            button.setDefaultAction(action)  # the group button now shows this tool
-        self.toolChanged.emit(tool)
+    def actions(self):
+        return list(self.actions_by_tool.values())
 
     def set_tool(self, tool: str):
-        action = self.actions_by_tool[tool]
-        action.setChecked(True)
-        button = self._group_buttons.get(tool)
-        if button is not None:
-            button.setDefaultAction(action)
+        self.actions_by_tool[tool].setChecked(True)
 
 
-class StyleToolBar(QToolBar):
+def section_label(text):
+    label = QLabel(text.upper())
+    label.setObjectName("sectionLabel")
+    label.setStyleSheet("QLabel#sectionLabel { color: palette(placeholder-text); font-size: 11px; "
+                        "font-weight: bold; letter-spacing: 1px; padding-top: 6px; }")
+    return label
+
+
+class StylePanel(QWidget):
     """Style of the selected drawings, or of the current tool when nothing is selected."""
 
     styleFieldsChanged = Signal(dict)
     presetsChanged = Signal(list)
 
     def __init__(self, style: Style, presets=None, parent=None):
-        super().__init__("Estilo", parent)
-        self.setIconSize(QSize(18, 18))
+        super().__init__(parent)
         self.presets = list(presets or DEFAULT_PRESETS)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
         self.target_label = QLabel()
         self.target_label.setToolTip("Si hay dibujos seleccionados, el estilo se aplica a ellos; "
                                      "si no, a la herramienta (que lo recuerda)")
-        self.addWidget(self.target_label)
-        self.addSeparator()
+        layout.addWidget(self.target_label)
 
+        colors = QHBoxLayout()
+        colors.setSpacing(4)
         self.current_color = QToolButton()
         self.current_color.setToolTip("Elegir otro color…")
-        self.current_color.setIconSize(QSize(26, 18))
+        self.current_color.setIconSize(QSize(30, 22))
         self.current_color.clicked.connect(self._pick_color)
-        self.addWidget(self.current_color)
+        colors.addWidget(self.current_color)
         for hex_color in SWATCHES:
-            action = self.addAction(color_icon(QColor(hex_color)), "")
-            action.setToolTip(hex_color)
-            action.triggered.connect(lambda _=False, c=hex_color: self._emit({"color": QColor(c)}))
+            button = QToolButton()
+            button.setIcon(color_icon(QColor(hex_color), 22))
+            button.setIconSize(QSize(22, 22))
+            button.setAutoRaise(True)
+            button.setToolTip(hex_color)
+            button.clicked.connect(lambda _=False, c=hex_color: self._emit({"color": QColor(c)}))
+            colors.addWidget(button)
+        colors.addStretch(1)
+        layout.addLayout(colors)
 
-        self.addWidget(QLabel(" Grosor "))
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         self.width_spin = QSpinBox()
         self.width_spin.setRange(1, 40)
         self.width_spin.valueChanged.connect(lambda v: self._emit({"width": float(v)}))
-        self.addWidget(self.width_spin)
-        self.dashed_action = self.addAction("┄ Discontinua")
-        self.dashed_action.setCheckable(True)
-        self.dashed_action.toggled.connect(lambda v: self._emit({"dashed": v}))
-        self.filled_action = self.addAction("■ Relleno")
-        self.filled_action.setCheckable(True)
-        self.filled_action.setToolTip("Relleno semitransparente para formas cerradas")
-        self.filled_action.toggled.connect(lambda v: self._emit({"filled": v}))
-        self.addWidget(QLabel(" Texto "))
+        form.addRow("Grosor", self.width_spin)
+        stroke = QHBoxLayout()
+        self.dashed_button = QToolButton()
+        self.dashed_button.setText("┄ Discontinua")
+        self.dashed_button.setCheckable(True)
+        self.dashed_button.toggled.connect(lambda v: self._emit({"dashed": v}))
+        self.filled_button = QToolButton()
+        self.filled_button.setText("■ Relleno")
+        self.filled_button.setCheckable(True)
+        self.filled_button.setToolTip("Relleno semitransparente para formas cerradas")
+        self.filled_button.toggled.connect(lambda v: self._emit({"filled": v}))
+        for button in (self.dashed_button, self.filled_button):
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            stroke.addWidget(button)
+        form.addRow("Trazo", stroke)
         self.font_spin = QSpinBox()
         self.font_spin.setRange(8, 160)
         self.font_spin.setSuffix(" px")
         self.font_spin.valueChanged.connect(lambda v: self._emit({"font_size": v}))
-        self.addWidget(self.font_spin)
-        self.addSeparator()
-
-        self.addWidget(QLabel(" En pantalla "))
+        form.addRow("Texto", self.font_spin)
         self.hold_combo = QComboBox()
         for value, text in HOLD_CHOICES:
             self.hold_combo.addItem(text, value)
         self.hold_combo.setToolTip("Cuánto tiempo se ve el dibujo al avanzar o reproducir el vídeo")
         self.hold_combo.currentIndexChanged.connect(lambda i: self._emit({"hold_ms": self.hold_combo.itemData(i)}))
-        self.addWidget(self.hold_combo)
-        self.addSeparator()
+        form.addRow("En pantalla", self.hold_combo)
+        layout.addLayout(form)
 
-        # Quick styles live in their own toolbar (placed by the window where there is room).
-        self.presets_bar = QToolBar("Estilos rápidos", self)
-        self.presets_bar.setObjectName("presets")
-        self.presets_bar.addWidget(QLabel(" Estilos rápidos: "))
-        # Buttons live in a plain container: rebuilding it relays out correctly even while shown.
-        self._presets_box = QWidget()
-        self._presets_layout = QHBoxLayout(self._presets_box)
-        self._presets_layout.setContentsMargins(0, 0, 0, 0)
-        self._presets_layout.setSpacing(2)
-        self.presets_bar.addWidget(self._presets_box)
+        presets_head = QHBoxLayout()
+        presets_head.addWidget(QLabel("Estilos rápidos"))
+        presets_head.addStretch(1)
         self.presets_button = QToolButton()
         self.presets_button.setText("⋯")
         self.presets_button.setToolTip("Guardar o eliminar estilos rápidos")
         self.presets_button.setPopupMode(QToolButton.InstantPopup)
         self.presets_button.setMenu(QMenu(self.presets_button))
         self.presets_button.menu().aboutToShow.connect(self._fill_presets_menu)
-        self.presets_bar.addWidget(self.presets_button)
+        presets_head.addWidget(self.presets_button)
+        layout.addLayout(presets_head)
+        self._presets_box = QWidget()
+        self._presets_layout = QGridLayout(self._presets_box)
+        self._presets_layout.setContentsMargins(0, 0, 0, 0)
+        self._presets_layout.setSpacing(2)
+        layout.addWidget(self._presets_box)
         self._preset_buttons = []
         self._rebuild_preset_actions()
 
         for button in self.findChildren(QToolButton):
             button.setFocusPolicy(Qt.NoFocus)
+        for widget in (self.width_spin, self.font_spin, self.hold_combo):
+            widget.setFocusPolicy(Qt.ClickFocus)
         self._updating = False
         self._style = style
         self.show_target("herramienta", style)
@@ -236,20 +253,19 @@ class StyleToolBar(QToolBar):
             self._presets_layout.removeWidget(button)
             button.deleteLater()
         self._preset_buttons = []
-        for preset in self.presets:
+        for index, preset in enumerate(self.presets):
             button = QToolButton()
             button.setIcon(color_icon(QColor(preset["color"])))
             button.setText(preset["name"])
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             button.setAutoRaise(True)
             button.setFocusPolicy(Qt.NoFocus)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             button.setToolTip(f"Estilo «{preset['name']}»: color {preset['color']}, grosor {preset['width']:g}"
                               + (", discontinua" if preset.get("dashed") else ""))
             button.clicked.connect(lambda _=False, p=preset: self.apply_preset(p))
-            self._presets_layout.addWidget(button)
+            self._presets_layout.addWidget(button, index // 2, index % 2)
             self._preset_buttons.append(button)
-        self._presets_box.adjustSize()
-        self.presets_bar.updateGeometry()
 
     def apply_preset(self, preset):
         self._emit({"color": QColor(preset["color"]), "width": float(preset["width"]),
@@ -290,13 +306,13 @@ class StyleToolBar(QToolBar):
     def show_target(self, label: str, style: Style):
         """Reflect `style` (of `label`: a tool or the selection) without emitting changes."""
         self._style = style
-        self.target_label.setText(f" Estilo de: <b>{label}</b> ")
+        self.target_label.setText(f"Estilo de: <b>{label}</b>")
         self._updating = True
         try:
-            self.current_color.setIcon(color_icon(QColor(style.color), 26))
+            self.current_color.setIcon(color_icon(QColor(style.color), 30))
             self.width_spin.setValue(round(style.width))
-            self.dashed_action.setChecked(style.dashed)
-            self.filled_action.setChecked(style.filled)
+            self.dashed_button.setChecked(style.dashed)
+            self.filled_button.setChecked(style.filled)
             self.font_spin.setValue(style.font_size)
             # Only the standard choices, plus the drawing's own duration if it is not one of them
             # (e.g. "until the end of the event" once resolved to seconds).
@@ -322,7 +338,7 @@ class StyleToolBar(QToolBar):
         if self._updating:
             return
         if "color" in fields:
-            self.current_color.setIcon(color_icon(QColor(fields["color"]), 26))
+            self.current_color.setIcon(color_icon(QColor(fields["color"]), 30))
         self.styleFieldsChanged.emit(fields)
 
 

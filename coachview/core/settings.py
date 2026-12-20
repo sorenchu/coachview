@@ -37,6 +37,7 @@ OPTIONS = {
     "video_window_geometry": Option("window/video_geometry", "", str),
     "freeze_drawings": Option("playback/freeze_drawings", False, bool),
     "seek_step_s": Option("playback/seek_step_s", 5.0, float),
+    "mode_key": Option("window/mode_key", "Tab", str),             # switches Estadísticas / Dibujo
     # Drawing
     "draw_color": Option("drawing/color", "#ff3b30", str),
     "draw_width": Option("drawing/width", 4.0, float),

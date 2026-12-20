@@ -51,7 +51,8 @@ from .playlist_view import PlaylistWidget
 from .settings_dialog import SPEEDS, SettingsDialog
 from .stats_view import StatsWindow
 from .timeline import TimelineSlider
-from .toolbars import StyleToolBar, ToolsToolBar, reserved_keys, style_from_settings, style_to_settings
+from .toolbars import StylePanel, ToolGrid, reserved_keys, style_from_settings, style_to_settings
+from .work_panel import DRAW, STATS, WorkPanel
 from .video_library import VideoLibraryDialog
 from .dock_title import DockTitleBar
 from .video_window import VideoWindow
@@ -154,6 +155,8 @@ class MainWindow(QMainWindow):
         self._seeking = False
         self._extra_dirty = False   # changes outside the undo stack (dashboard, margins)
         self._hotkeys = []
+        self.mode = STATS
+        self.mode_action = None
         self.selected_event_id = None
         self.editor = None
         self.stats_window = None
@@ -293,22 +296,17 @@ class MainWindow(QMainWindow):
         self.video_window = None
 
     def _build_toolbars(self):
-        self.tools_bar = ToolsToolBar(self)
-        self.tools_bar.setObjectName("tools")
-        self.tools_bar.toolChanged.connect(self.view.set_tool)
-        self.tools_bar.set_tool(self.view.tool_name())
-        self.addToolBar(Qt.LeftToolBarArea, self.tools_bar)
-
-        self.style_bar = StyleToolBar(self.view.style, self._load_json_setting("drawing_presets"), self)
-        self.style_bar.styleFieldsChanged.connect(self.view.set_style_fields)
-        self.style_bar.presetsChanged.connect(lambda presets: self._save_json_setting("drawing_presets", presets))
-        self.style_bar.setObjectName("style")
-        self.addToolBar(Qt.TopToolBarArea, self.style_bar)
-        self.addToolBarBreak(Qt.TopToolBarArea)
+        # Drawing tools and style live in the side panel's "Dibujo" mode (see _build_docks).
+        self.tool_grid = ToolGrid()
+        self.tool_grid.toolChanged.connect(self._choose_tool)
+        self.tool_grid.set_tool(self.view.tool_name())
+        self.addActions(self.tool_grid.actions())  # Mayús+letra also works in stats mode
+        self.style_panel = StylePanel(self.view.style, self._load_json_setting("drawing_presets"))
+        self.style_panel.styleFieldsChanged.connect(self.view.set_style_fields)
+        self.style_panel.presetsChanged.connect(lambda presets: self._save_json_setting("drawing_presets", presets))
         self.edit_bar = QToolBar("Edición", self)
         self.edit_bar.setObjectName("edit")
         self.addToolBar(Qt.TopToolBarArea, self.edit_bar)
-        self.addToolBar(Qt.TopToolBarArea, self.style_bar.presets_bar)
 
         self.undo_action = QAction("↶ Deshacer", self)
         self.undo_action.setShortcut(QKeySequence.Undo)
@@ -331,11 +329,8 @@ class MainWindow(QMainWindow):
         self.retrack_action.setToolTip("Volver a seguir al jugador seleccionado desde este fotograma "
                                        "(también: arrastra el círculo a su sitio)")
         self.retrack_action.triggered.connect(lambda: [self.view.retrack_from_here(t) for t in self.view.selected_tracks()])
-        for action in (self.undo_action, self.redo_action, self.delete_action, self.clear_frame_action):
+        for action in (self.undo_action, self.redo_action, self.delete_action):
             self.edit_bar.addAction(action)
-        self.edit_bar.addSeparator()
-        self.edit_bar.addAction(self.end_track_action)
-        self.edit_bar.addAction(self.retrack_action)
         self.undo_stack.canUndoChanged.connect(self.undo_action.setEnabled)
         self.undo_stack.canRedoChanged.connect(self.redo_action.setEnabled)
         self.undo_action.setEnabled(False)
@@ -353,14 +348,13 @@ class MainWindow(QMainWindow):
         self.panel = DashboardPanel()
         self.dashboard_scroll = FittingScrollArea(self.panel)
         self.dashboard_scroll.set_fit_enabled(self.app_settings.get("dashboard_fit"))
-        self.dashboard_dock = self._dock("Tablero", self.dashboard_scroll, Qt.RightDockWidgetArea, "dashboard")
-
         self.event_list = EventListWidget(self.events)
-        self.events_dock = self._dock("Eventos", self.event_list, Qt.RightDockWidgetArea, "events")
         self.drawing_list = DrawingListWidget(self.view, self.events, self.player.frame_time)
-        self.drawings_dock = self._dock("Dibujos", self.drawing_list, Qt.RightDockWidgetArea, "drawings")
-        self.tabifyDockWidget(self.events_dock, self.drawings_dock)
-        self.events_dock.raise_()
+        self.work_panel = WorkPanel(self.dashboard_scroll, self.event_list, self.tool_grid, self.style_panel,
+                                    [self.clear_frame_action, self.end_track_action, self.retrack_action],
+                                    self.drawing_list)
+        self.work_panel.modeChanged.connect(self.set_mode)
+        self.work_dock = self._dock("Estadísticas y dibujo", self.work_panel, Qt.RightDockWidgetArea, "work")
 
         self.matrix = MatrixWidget(self.events, lambda: self.dashboard)
         self.matrix_dock = self._dock("Matriz de eventos", self.matrix, Qt.BottomDockWidgetArea, "matrix")
@@ -369,7 +363,7 @@ class MainWindow(QMainWindow):
         self.playlist_dock = self._dock("Lista de reproducción", self.playlist, Qt.BottomDockWidgetArea, "playlist")
         self.tabifyDockWidget(self.matrix_dock, self.playlist_dock)
         self.matrix_dock.raise_()
-        self.resizeDocks([self.dashboard_dock], [360], Qt.Horizontal)
+        self.resizeDocks([self.work_dock], [380], Qt.Horizontal)
         self.resizeDocks([self.matrix_dock], [220], Qt.Vertical)
 
     def _build_menu(self):
@@ -428,6 +422,15 @@ class MainWindow(QMainWindow):
         menu.addAction(action("Exportar informe E&xcel…", lambda: self.stats().export_excel()))
 
         menu = self.menuBar().addMenu("&Ver")
+        self.stats_mode_action = action("Modo &estadísticas", lambda: self.set_mode(STATS))
+        self.draw_mode_action = action("Modo &dibujo", lambda: self.set_mode(DRAW))
+        mode_group = QActionGroup(self)
+        for a in (self.stats_mode_action, self.draw_mode_action):
+            a.setCheckable(True)
+            mode_group.addAction(a)
+            menu.addAction(a)
+        self.stats_mode_action.setChecked(True)
+        menu.addSeparator()
         self.fit_dashboard_action = action("Ajustar el tablero al panel", self._toggle_dashboard_fit)
         self.fit_dashboard_action.setCheckable(True)
         self.fit_dashboard_action.setChecked(self.app_settings.get("dashboard_fit"))
@@ -441,7 +444,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(self.exit_focus_action)
         menu.addSeparator()
-        for dock in (self.dashboard_dock, self.events_dock, self.drawings_dock, self.matrix_dock, self.playlist_dock):
+        for dock in (self.work_dock, self.matrix_dock, self.playlist_dock):
             menu.addAction(dock.toggleViewAction())
 
     def _key_action(self, key, callback, text=""):
@@ -465,6 +468,7 @@ class MainWindow(QMainWindow):
         self._key_action("Shift+Left", lambda: self.seek_relative(-1))
         self._key_action("Shift+Right", lambda: self.seek_relative(1))
         self._key_action("F11", self.toggle_fullscreen, "Pantalla completa")
+        self._rebuild_mode_shortcut()
 
     def _connect(self):
         p = self.player
@@ -483,7 +487,7 @@ class MainWindow(QMainWindow):
         self.tracker.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.tracker.activityChanged.connect(self._update_tracking_label)
         self.view.frameRequested.connect(self.player.go_to_frame)
-        self.view.styleTargetChanged.connect(self.style_bar.show_target)
+        self.view.styleTargetChanged.connect(self.style_panel.show_target)
         self.view.toolStylesChanged.connect(self._save_tool_styles)
         self.view.drawRequested.connect(self._pause_to_draw)
         self.view.toolRequested.connect(self._select_tool)
@@ -554,7 +558,7 @@ class MainWindow(QMainWindow):
                 self.events.cancel_recording(element_id)
         self._show_recordings()
         suffix = "" if self.dashboard_path else " (no está en la biblioteca)"
-        self.dashboard_dock.setWindowTitle(f"Tablero — {dashboard.name}{suffix}")
+        self.work_panel.set_dashboard_name(f"Tablero: {dashboard.name}{suffix}")
         self._rebuild_hotkeys()
         self._show_selected_event()
         self.matrix.refresh()
@@ -571,13 +575,15 @@ class MainWindow(QMainWindow):
                 self.video_window.removeAction(action)
             action.deleteLater()
         self._hotkeys = []
-        reserved = reserved_keys()
+        reserved = reserved_keys(self.mode_key())
         skipped = []
         for key, callback, description in self.panel.hotkey_bindings():
             if key in reserved or key.startswith(("Ctrl+", "Alt+")):
                 skipped.append(f"{key} ({description})")
                 continue
-            self._hotkeys.append(self._key_action(key, callback, description))
+            action = self._key_action(key, callback, description)
+            action.setEnabled(self.mode == STATS)  # the dashboard's keys only work in stats mode
+            self._hotkeys.append(action)
         if skipped:
             self.statusBar().showMessage("Teclas del tablero ignoradas por estar reservadas: " + ", ".join(skipped), 10000)
 
@@ -598,7 +604,7 @@ class MainWindow(QMainWindow):
             if not same and not self.editor.close():
                 return
         if self.editor is None:
-            self.editor = DashboardEditor(dashboard, path, self.dashboards, reserved_keys(), self)
+            self.editor = DashboardEditor(dashboard, path, self.dashboards, reserved_keys(self.mode_key()), self)
             self.editor.setWindowFlag(Qt.Window)
             self.editor.setAttribute(Qt.WA_DeleteOnClose)
             self.editor.applied.connect(self.set_dashboard)
@@ -702,9 +708,11 @@ class MainWindow(QMainWindow):
         return {"ffmpeg_path": get("ffmpeg_path"), "crf": get("video_crf"), "preset": get("video_preset")}
 
     def open_settings(self):
-        dialog = SettingsDialog(self.app_settings, self.dashboards, self)
+        dialog = SettingsDialog(self.app_settings, self.dashboards, self, mode_key_problem=self._mode_key_problem)
         if dialog.exec():
             self._apply_settings()
+            self._rebuild_mode_shortcut()
+            self._rebuild_hotkeys()
             self.statusBar().showMessage("Preferencias guardadas", 4000)
 
     def open_video_library(self):
@@ -1138,6 +1146,7 @@ class MainWindow(QMainWindow):
         if focus and not focus[0] <= ms <= focus[1]:
             self.exit_focus()  # the drawing is outside the event being shown
         self.player.seek(ms)
+        self.set_mode(DRAW)
         self._on_state_changed(QMediaPlayer.PausedState)
         self.view.set_current_frame(item.frame)
         self._select_tool("select")
@@ -1222,6 +1231,7 @@ class MainWindow(QMainWindow):
         self.playlist.sync_margins()
         self.selected_event_id = None
         self._extra_dirty = False
+        self.set_mode(STATS)  # a video always opens in stats mode
         self.player.open(path)
         self._apply_default_speed()
         try:
@@ -1247,17 +1257,15 @@ class MainWindow(QMainWindow):
         icon = QStyle.SP_MediaPause if playing else QStyle.SP_MediaPlay
         self.play_btn.setIcon(self.style().standardIcon(icon))
         self.play_btn.setToolTip("Pausa (Espacio)" if playing else "Reproducir (Espacio)")
-        # Pausing enters drawing mode; playing leaves it.
-        self.view.set_drawing_enabled(not playing and self.player.has_media())
+        # In drawing mode, the paused video is drawn on; playing it disables drawing until the next pause.
+        self.view.set_drawing_enabled(self.mode == DRAW and not playing and self.player.has_media())
         if playing:
             freeze = self.play_mode_combo.currentData() == FREEZE_ON_PLAY
             self.view.set_freeze(self.view.current_frame() if freeze else None)
         else:
             self.view.set_freeze(None)
             self.view.set_current_frame(self.player.frame_at(self.player.position()))
-        self.mode_label.setText("✏️ Modo dibujo: haz clic en el vídeo para dibujar" if self.view.drawing_enabled()
-                                else "▶ Reproduciendo · clic en el vídeo para pausar y dibujar"
-                                if playing else "")
+        self._update_mode_label()
         self._update_edit_actions()
 
     def _on_position_changed(self, position: int):
@@ -1440,14 +1448,78 @@ class MainWindow(QMainWindow):
     # --- drawing helpers ------------------------------------------------------
 
     def _pause_to_draw(self):
-        """Clicking the video while it plays pauses it so the click can draw."""
-        if self.player.has_media() and self.player.is_playing():
+        """A click on the video that cannot draw: in drawing mode it pauses a playing video so the
+        click can draw; in stats mode it plays or pauses."""
+        if not self.player.has_media():
+            return
+        if self.mode == STATS:
+            self.player.toggle()
+        elif self.player.is_playing():
             self.player.pause()
             self._on_state_changed(QMediaPlayer.PausedState)
 
     def _select_tool(self, tool):
-        self.tools_bar.set_tool(tool)
+        self.tool_grid.set_tool(tool)
         self.view.set_tool(tool)
+
+    def _choose_tool(self, tool):
+        """A tool picked in the grid or with Mayús+letra: drawing needs drawing mode."""
+        self.view.set_tool(tool)
+        self.set_mode(DRAW)
+
+    # --- modes: statistics / drawing -----------------------------------------
+
+    def set_mode(self, mode):
+        """Estadísticas (dashboard, events, its hotkeys) or Dibujo (tools, style, drawing on the video)."""
+        if mode == DRAW and self.player.has_media() and self.player.is_playing():
+            self.player.pause()  # entering drawing mode stops on the current frame, as in the web client
+        self.mode = mode
+        self.work_panel.set_mode(mode)
+        (self.draw_mode_action if mode == DRAW else self.stats_mode_action).setChecked(True)
+        for action in self._hotkeys:
+            action.setEnabled(mode == STATS)
+        self._on_state_changed(self.player.player.playbackState())
+
+    def toggle_mode(self):
+        self.set_mode(STATS if self.mode == DRAW else DRAW)
+
+    def mode_key(self) -> str:
+        return self.app_settings.get("mode_key") or "Tab"
+
+    def _rebuild_mode_shortcut(self):
+        if self.mode_action is not None:
+            self.removeAction(self.mode_action)
+            if self.video_window is not None:
+                self.video_window.removeAction(self.mode_action)
+            self.mode_action.deleteLater()
+        self.mode_action = self._key_action(self.mode_key(), self.toggle_mode, "Cambiar entre estadísticas y dibujo")
+        text = QKeySequence(self.mode_key()).toString(QKeySequence.NativeText)
+        self.work_panel.switch.set_shortcut_hint(text)
+        self.stats_mode_action.setText(f"Modo &estadísticas ({text}: alternar)")
+        self.draw_mode_action.setText(f"Modo &dibujo ({text}: alternar)")
+        self._update_mode_label()
+
+    def _mode_key_problem(self, key: str):
+        """Why `key` cannot switch modes (None if it can)."""
+        others = reserved_keys("") - {"Tab"}
+        if key in others:
+            return f"{key} ya lo usa CoachView (reproducción, herramientas de dibujo o edición)."
+        for hotkey, _callback, description in self.panel.hotkey_bindings():
+            if QKeySequence(hotkey).toString() == key:
+                return f"{key} ya es la tecla de «{description}» en el tablero actual."
+        return None
+
+    def _update_mode_label(self):
+        if not hasattr(self, "work_panel"):
+            return
+        key = QKeySequence(self.mode_key()).toString(QKeySequence.NativeText)
+        if self.mode == DRAW:
+            text = ("✏️ Modo dibujo: haz clic en el vídeo para dibujar" if self.view.drawing_enabled()
+                    else "✏️ Modo dibujo · ▶ reproduciendo: clic en el vídeo para pausar y dibujar"
+                    if self.player.is_playing() else "✏️ Modo dibujo")
+            self.mode_label.setText(f"{text}  ·  {key}: estadísticas")
+        else:
+            self.mode_label.setText(f"📊 Modo estadísticas: pulsa el tablero o sus teclas  ·  {key}: dibujo")
 
     def end_selection_here(self):
         for track in self.view.selected_tracks():

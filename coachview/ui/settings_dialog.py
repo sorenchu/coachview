@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QKeySequenceEdit,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -32,8 +34,9 @@ SPEEDS = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings, dashboard_library, parent=None):
+    def __init__(self, settings, dashboard_library, parent=None, mode_key_problem=None):
         super().__init__(parent)
+        self.mode_key_problem = mode_key_problem  # key -> reason it cannot switch modes, or None
         self.setWindowTitle("Preferencias")
         self.resize(560, 420)
         self.settings = settings
@@ -110,6 +113,15 @@ class SettingsDialog(QDialog):
         self.seek_step.setSingleStep(0.5)
         self.seek_step.setSuffix(" s")
         form.addRow("Salto con Mayús+← / Mayús+→:", self.seek_step)
+        self.mode_key = QKeySequenceEdit()
+        self.mode_key.setMaximumSequenceLength(1)
+        self.mode_key.setClearButtonEnabled(True)
+        self.mode_key.setToolTip("Haz clic y pulsa la tecla. Vacío = Tab")
+        form.addRow("Cambiar entre estadísticas y dibujo:", self.mode_key)
+        note = QLabel("<small>Alterna los dos modos del panel lateral. Déjalo vacío (✕) para usar Tab. "
+                      "No puede ser una tecla del tablero ni una que ya use CoachView.</small>")
+        note.setWordWrap(True)
+        form.addRow(note)
         return page
 
     def _drawing(self):
@@ -255,6 +267,7 @@ class SettingsDialog(QDialog):
         self._select(self.speed, get("default_speed"))
         self._select(self.freeze, get("freeze_drawings"))
         self.seek_step.setValue(get("seek_step_s"))
+        self.mode_key.setKeySequence(QKeySequence(get("mode_key")))
         self._color = QColor(get("draw_color"))
         self._show_color()
         self.width.setValue(round(get("draw_width")))
@@ -290,6 +303,7 @@ class SettingsDialog(QDialog):
             "default_speed": self.speed.currentData(),
             "freeze_drawings": self.freeze.currentData(),
             "seek_step_s": self.seek_step.value(),
+            "mode_key": self.mode_key.keySequence().toString() or "Tab",
             "draw_color": self._color.name(),
             "draw_width": float(self.width.value()),
             "draw_font_size": self.font_size.value(),
@@ -312,5 +326,12 @@ class SettingsDialog(QDialog):
         }
 
     def accept(self):
+        key = self.mode_key.keySequence().toString() or "Tab"
+        problem = self.mode_key_problem(key) if self.mode_key_problem else None
+        if problem:
+            self.tabs.setCurrentWidget(self.mode_key.parentWidget())
+            self.mode_key.setFocus()
+            QMessageBox.warning(self, "Preferencias", f"No se puede usar ese atajo para cambiar de modo:\n{problem}")
+            return
         self.settings.update(self.values())
         super().accept()
