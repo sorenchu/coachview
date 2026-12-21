@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
-    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -27,7 +26,40 @@ QPushButton#modeButton { border: 0; border-radius: 7px; padding: 10px 6px; font-
 QPushButton#modeButton:!checked { background: transparent; }
 QPushButton#modeButton[mode="stats"]:checked { background: #ffcc00; color: #000; }
 QPushButton#modeButton[mode="draw"]:checked { background: #0a84ff; color: #fff; }
+QPushButton#pageButton { border: 0; border-radius: 7px; padding: 7px 6px; font-weight: bold; }
+QPushButton#pageButton:!checked { background: transparent; color: palette(placeholder-text); }
+QPushButton#pageButton:checked { background: palette(button); color: palette(button-text); }
 """
+
+
+class Segmented(QFrame):
+    """Row of exclusive buttons (the look of the web client's switches)."""
+
+    changed = Signal(int)
+
+    def __init__(self, labels, object_name="pageButton", parent=None):
+        super().__init__(parent)
+        self.setObjectName("modeSwitch")
+        self.setStyleSheet(_SWITCH_STYLE)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(3)
+        self.group = QButtonGroup(self)
+        self.buttons = []
+        for index, text in enumerate(labels):
+            button = QPushButton(text)
+            button.setObjectName(object_name)
+            button.setCheckable(True)
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setCursor(Qt.PointingHandCursor)
+            self.group.addButton(button, index)
+            layout.addWidget(button, 1)
+            self.buttons.append(button)
+            button.clicked.connect(lambda _=False, i=index: self.changed.emit(i))
+        self.buttons[0].setChecked(True)
+
+    def set_current(self, index):
+        self.buttons[index].setChecked(True)
 
 
 class ModeSwitch(QFrame):
@@ -77,11 +109,18 @@ class WorkPanel(QWidget):
         self.switch = ModeSwitch()
         self.switch.modeChanged.connect(self.modeChanged)
 
-        # Estadísticas: the dashboard and the event list, as tabs.
-        self.stats_tabs = QTabWidget()
-        self.stats_tabs.setDocumentMode(True)
-        self.stats_tabs.addTab(dashboard, "Tablero")
-        self.stats_tabs.addTab(events, "Eventos")
+        # Estadísticas: the dashboard or the event list, chosen with a second switch.
+        self.stats_switch = Segmented(["Tablero", "Eventos"])
+        self.stats_pages = QStackedWidget()
+        self.stats_pages.addWidget(dashboard)
+        self.stats_pages.addWidget(events)
+        self.stats_switch.changed.connect(self.stats_pages.setCurrentIndex)
+        self.stats_page = QWidget()
+        stats = QVBoxLayout(self.stats_page)
+        stats.setContentsMargins(0, 0, 0, 0)
+        stats.setSpacing(6)
+        stats.addWidget(self.stats_switch)
+        stats.addWidget(self.stats_pages, 1)
 
         # Dibujo: tools, style and drawing actions (scrollable if the panel is short), then the drawings.
         controls = QWidget()
@@ -116,7 +155,7 @@ class WorkPanel(QWidget):
         draw.addWidget(drawings, 1)
 
         self.stack = QStackedWidget()
-        self.stack.addWidget(self.stats_tabs)
+        self.stack.addWidget(self.stats_page)
         self.stack.addWidget(self.draw_page)
 
         layout = QVBoxLayout(self)
@@ -127,10 +166,14 @@ class WorkPanel(QWidget):
 
     def set_mode(self, mode):
         self.switch.set_mode(mode)
-        self.stack.setCurrentWidget(self.draw_page if mode == DRAW else self.stats_tabs)
+        self.stack.setCurrentWidget(self.draw_page if mode == DRAW else self.stats_page)
 
     def set_dashboard_name(self, text):
-        self.stats_tabs.setTabToolTip(0, text)
+        self.stats_switch.buttons[0].setToolTip(text)
+
+    def set_event_count(self, count):
+        self.stats_switch.buttons[1].setText(f"Eventos ({count})")
 
     def show_events(self):
-        self.stats_tabs.setCurrentIndex(1)
+        self.stats_switch.set_current(1)
+        self.stats_pages.setCurrentIndex(1)

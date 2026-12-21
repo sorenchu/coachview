@@ -357,6 +357,7 @@ class MainWindow(QMainWindow):
                                     self.drawing_list)
         self.work_panel.modeChanged.connect(self.set_mode)
         self.work_dock = self._dock("Estadísticas y dibujo", self.work_panel, Qt.RightDockWidgetArea, "work")
+        self.work_panel.set_event_count(0)
 
         self.matrix = MatrixWidget(self.events, lambda: self.dashboard)
         self.matrix_dock = self._dock("Matriz de eventos", self.matrix, Qt.BottomDockWidgetArea, "matrix")
@@ -522,6 +523,11 @@ class MainWindow(QMainWindow):
         self.event_list.setEndRequested.connect(lambda i: self._set_event_bound(i, start=False))
 
         self.matrix.playlistRequested.connect(self.show_playlist)
+        self.events.eventsChanged.connect(lambda: self.work_panel.set_event_count(len(self.events.events())))
+        self.playlist.detailsRequested.connect(self.edit_events_details)
+        self.playlist.setStartRequested.connect(lambda i: self._set_event_bound(i, start=True))
+        self.playlist.setEndRequested.connect(lambda i: self._set_event_bound(i, start=False))
+        self.playlist.eventActivated.connect(self.activate_event)
         self.matrix.table.currentCellChanged.connect(lambda *_: self._update_edit_actions())
         self.playlist.playRequested.connect(self.player.play_clips)
         self.playlist.stopRequested.connect(self._stop_playlist)

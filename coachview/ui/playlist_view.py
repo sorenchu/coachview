@@ -1,4 +1,5 @@
-"""Clip playlist built from the matrix (or the event list), with FFmpeg export."""
+"""Clip playlist built from the matrix (or the event list), with FFmpeg export.
+Its events can be edited from here too (descriptors, start and end)."""
 
 import shutil
 import tempfile
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
@@ -32,6 +34,11 @@ from .event_list import qualifiers_text, swatch
 class PlaylistWidget(QWidget):
     playRequested = Signal(list, int)   # [(start_ms, end_ms)], index to start at
     stopRequested = Signal()
+    # Same meaning as in EventListWidget, so the window handles both alike.
+    detailsRequested = Signal(list)     # edit descriptors (and position) of these events
+    setStartRequested = Signal(str)     # event id: start at the current time
+    setEndRequested = Signal(str)
+    eventActivated = Signal(str)        # go to the event
 
     exportFinished = Signal(bool, str)
 
@@ -54,6 +61,9 @@ class PlaylistWidget(QWidget):
         self.tree.header().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(5, QHeaderView.Stretch)
         self.tree.itemDoubleClicked.connect(lambda item, _c: self.play(self.tree.indexOfTopLevelItem(item)))
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
+        self.tree.currentItemChanged.connect(lambda *_: self._update_edit_button())
 
         self.before_spin = self._seconds_spin(manager.point_before_ms)
         self.after_spin = self._seconds_spin(manager.point_after_ms)
@@ -67,9 +77,12 @@ class PlaylistWidget(QWidget):
                                                     if self.tree.currentItem() else 0))
         stop = QPushButton("■ Detener")
         stop.clicked.connect(self.stopRequested)
+        self.edit_button = QPushButton("Editar evento…")
+        self.edit_button.setToolTip("Editar los descriptores del clip seleccionado (clic derecho: más opciones)")
+        self.edit_button.clicked.connect(lambda: self.selected_id() and self.detailsRequested.emit([self.selected_id()]))
         self.export_button = QPushButton("Exportar vídeo…")
         self.export_button.clicked.connect(self.export)
-        for b in (play_all, play_from, stop, self.export_button):
+        for b in (play_all, play_from, stop, self.edit_button, self.export_button):
             b.setFocusPolicy(Qt.NoFocus)
 
         margins = QHBoxLayout()
@@ -82,6 +95,7 @@ class PlaylistWidget(QWidget):
         for b in (play_all, play_from, stop):
             buttons.addWidget(b)
         buttons.addStretch(1)
+        buttons.addWidget(self.edit_button)
         buttons.addWidget(self.export_button)
 
         layout = QVBoxLayout(self)
@@ -130,8 +144,32 @@ class PlaylistWidget(QWidget):
     def clips(self):
         return [self.manager.clip_range(e) for e in self.events()]
 
+    def selected_id(self):
+        item = self.tree.currentItem()
+        return item.data(0, Qt.UserRole) if item is not None else None
+
+    def _update_edit_button(self):
+        self.edit_button.setEnabled(self.selected_id() is not None)
+
+    def _context_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        self.tree.setCurrentItem(item)
+        event_id = item.data(0, Qt.UserRole)
+        index = self.tree.indexOfTopLevelItem(item)
+        menu = QMenu(self)
+        menu.addAction("Editar descriptores…", lambda: self.detailsRequested.emit([event_id]))
+        menu.addAction("Fijar inicio en el tiempo actual", lambda: self.setStartRequested.emit(event_id))
+        menu.addAction("Fijar fin en el tiempo actual", lambda: self.setEndRequested.emit(event_id))
+        menu.addSeparator()
+        menu.addAction("Ir al evento", lambda: self.eventActivated.emit(event_id))
+        menu.addAction("▶ Reproducir desde aquí", lambda: self.play(index))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
     def refresh(self):
         events = self.events()
+        selected = self.selected_id()  # kept across refreshes (editing an event refreshes the list)
         self.tree.clear()
         total = 0
         for n, event in enumerate(events, start=1):
@@ -140,10 +178,14 @@ class PlaylistWidget(QWidget):
             item = QTreeWidgetItem([str(n), event.category, format_time(start), format_time(end),
                                     f"{(end - start) / 1000:.1f} s", qualifiers_text(event)])
             item.setIcon(1, swatch(event.color))
+            item.setData(0, Qt.UserRole, event.id)
             self.tree.addTopLevelItem(item)
+            if event.id == selected:
+                self.tree.setCurrentItem(item)
         summary = f"{len(events)} clips · {total / 1000:.1f} s" if events else "vacía"
         self.title_label.setText(f"<b>{self.title}</b> — {summary}")
         self.export_button.setEnabled(bool(events))
+        self._update_edit_button()
 
     def highlight(self, index):
         item = self.tree.topLevelItem(index)
