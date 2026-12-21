@@ -57,6 +57,7 @@ from .video_library import VideoLibraryDialog
 from .dock_title import DockTitleBar
 from .video_window import VideoWindow
 from .voice_input import VoiceInput
+from ..core.voice import CHOOSE, PAUSE, PLAY, PLAYER_COMMANDS, UNDO, Interpreter, Target
 from .widgets import ElidedLabel
 
 VIDEO_FILTER = "Vídeos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v);;Todos los archivos (*)"
@@ -159,6 +160,11 @@ class MainWindow(QMainWindow):
         self.mode = STATS
         self.mode_action = None
         self.voice = None   # VoiceInput, created when a descriptor dialog first needs it
+        self.voice_session = False      # F2: listening for events and "pausa" / "continuar"
+        self.voice_action = None
+        self._voice_in_dialog = False   # the descriptor dialog has the microphone
+        self._speech_start_ms = None    # video time when the current utterance began
+        self.voice_interpreter = None
         self.selected_event_id = None
         self.editor = None
         self.stats_window = None
@@ -257,9 +263,20 @@ class MainWindow(QMainWindow):
         self.detach_btn.setFocusPolicy(Qt.NoFocus)
         self.detach_btn.clicked.connect(self.toggle_video_window)
         transport.addWidget(self.detach_btn)
+        self.voice_btn = QToolButton()
+        self.voice_btn.setAutoRaise(True)
+        self.voice_btn.setCheckable(True)
+        self.voice_btn.setText("🎤")
+        self.voice_btn.setFocusPolicy(Qt.NoFocus)
+        self.voice_btn.clicked.connect(lambda checked: self.set_voice_session(checked))
+        transport.addWidget(self.voice_btn)
 
         info = QHBoxLayout()
         info.addWidget(self.mode_label, 3)
+        self.voice_label = ElidedLabel()
+        self.voice_label.setStyleSheet("color: #c62828; font-weight: bold;")
+        self.voice_label.hide()
+        info.addWidget(self.voice_label, 3)
         info.addWidget(self.frame_label)
         info.addSpacing(12)
         info.addWidget(self.calibration_label, 2)
@@ -472,6 +489,7 @@ class MainWindow(QMainWindow):
         self._key_action("Shift+Right", lambda: self.seek_relative(1))
         self._key_action("F11", self.toggle_fullscreen, "Pantalla completa")
         self._rebuild_mode_shortcut()
+        self._rebuild_voice_shortcut()
 
     def _connect(self):
         p = self.player
@@ -721,6 +739,7 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             self._apply_settings()
             self._rebuild_mode_shortcut()
+            self._rebuild_voice_shortcut()
             self._rebuild_hotkeys()
             self.statusBar().showMessage("Preferencias guardadas", 4000)
 
@@ -881,11 +900,11 @@ class MainWindow(QMainWindow):
 
     # --- tagging ------------------------------------------------------------
 
-    def tag(self, element):
+    def tag(self, element, position=None):
         if not self.player.has_media():
             self.statusBar().showMessage("Abre un vídeo antes de etiquetar eventos", 4000)
             return
-        position = self.player.position()
+        position = self.player.position() if position is None else position
         if element.type == EVENT_TOGGLE and not self.events.is_recording(element.id):
             closed = self.events.start_recording(element, position)
             self.statusBar().showMessage(f"Grabando «{element.label}» desde {format_time(position)}… "
@@ -922,12 +941,19 @@ class MainWindow(QMainWindow):
             return
         ids = {e.id for e in events}
         others = [e.location for e in self.events.events() if e.location and e.id not in ids]
-        if self.voice is None:
-            self.voice = VoiceInput(self.app_settings, self)
+        listening = self.voice_session
+        if listening:  # the dialog takes the microphone, with its own phrases, and gives it back
+            self._voice_in_dialog = True
+            self.voice.stop()
         dialog = DescriptorDialog(self.dashboard, events, self.app_settings.get("descriptor_autoclose"), others,
-                                  self.events.qualifier_usage(), self, voice=self.voice,
-                                  voice_key=self.app_settings.get("voice_key"))
-        accepted = dialog.exec()
+                                  self.events.qualifier_usage(), self, voice=self._voice(),
+                                  voice_key=self.voice_key(), listen=listening)
+        try:
+            accepted = dialog.exec()
+        finally:
+            self._voice_in_dialog = False
+            if self.voice_session:
+                self._listen_for_events()
         if dialog.single and dialog.auto_close.isChecked() != self.app_settings.get("descriptor_autoclose"):
             self.app_settings.update({"descriptor_autoclose": dialog.auto_close.isChecked()})
         if accepted:
@@ -1425,6 +1451,7 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.Discard
 
     def closeEvent(self, event):
+        self.set_voice_session(False)  # the microphone never stays open
         if self.editor is not None and not self.editor.close():
             event.ignore()
             return
@@ -1522,6 +1549,123 @@ class MainWindow(QMainWindow):
             if QKeySequence(hotkey).toString() == key:
                 return f"{key} ya es la tecla de «{description}» en el tablero actual."
         return None
+
+    # --- voice: tagging and playback by voice -----------------------------------
+
+    def _voice(self):
+        if self.voice is None:
+            self.voice = VoiceInput(self.app_settings, self)
+            self.voice.final.connect(self._on_voice_final)
+            self.voice.partial.connect(self._on_voice_partial)
+            self.voice.error.connect(self._on_voice_error)
+        return self.voice
+
+    def voice_key(self) -> str:
+        return self.app_settings.get("voice_key") or "F2"
+
+    def _rebuild_voice_shortcut(self):
+        if self.voice_action is not None:
+            self.removeAction(self.voice_action)
+            if self.video_window is not None:
+                self.video_window.removeAction(self.voice_action)
+            self.voice_action.deleteLater()
+        self.voice_action = self._key_action(self.voice_key(), self.toggle_voice_session, "Dictado por voz")
+        key = QKeySequence(self.voice_key()).toString(QKeySequence.NativeText)
+        self.voice_btn.setToolTip(f"Dictado por voz ({key}): di un evento del tablero para etiquetarlo, "
+                                  "«pausa» o «continuar» para el vídeo, «deshacer» para quitar el último")
+
+    def toggle_voice_session(self):
+        self.set_voice_session(not self.voice_session)
+
+    def set_voice_session(self, on):
+        if on and not self.voice_session:
+            voice = self._voice()
+            if not voice.available():
+                QMessageBox.information(self, "Dictado por voz", "Para usar la voz, instala el paquete «vosk» "
+                                        "(pip install vosk) y reinicia CoachView.")
+            elif not self.player.has_media():
+                self.statusBar().showMessage("Abre un vídeo antes de usar la voz", 4000)
+            elif voice.ensure_model(self):
+                self.voice_session = True
+                self._listen_for_events()
+        elif not on and self.voice_session:
+            self.voice_session = False
+            if self.voice is not None and not self._voice_in_dialog:
+                self.voice.stop()
+            self.statusBar().showMessage("Dictado por voz desactivado", 3000)
+        self.voice_btn.setChecked(self.voice_session)
+        self._show_voice_status()
+
+    def _listen_for_events(self):
+        labels = [e.label for e in self.dashboard.event_buttons()]
+        try:
+            known, aliases = self.voice.vocabulary(labels)
+            self.voice_interpreter = Interpreter([Target("Evento", labels)], known.__contains__,
+                                                 PLAYER_COMMANDS, aliases)
+            ok = self.voice.start(self.voice_interpreter.phrases(with_names=False))
+        except Exception as exc:  # audio or model problems: just leave voice off
+            self.voice_session = False
+            QMessageBox.warning(self, "Dictado por voz", f"No se pudo iniciar el dictado:\n{exc}")
+            ok = False
+        if not ok:
+            self.voice_session = False
+        self._speech_start_ms = None
+        self.voice_btn.setChecked(self.voice_session)
+        self._show_voice_status()
+
+    def _show_voice_status(self, text=None):
+        self.voice_label.setVisible(self.voice_session)
+        if self.voice_session:
+            key = QKeySequence(self.voice_key()).toString(QKeySequence.NativeText)
+            self.voice_label.setText(text or f"● Escuchando: di un evento, «pausa» o «continuar»  ·  {key}: parar")
+
+    def _voice_listening(self) -> bool:
+        return self.voice_session and not self._voice_in_dialog and self.voice_interpreter is not None
+
+    def _on_voice_partial(self, text):
+        if not self._voice_listening():
+            return
+        if text and self._speech_start_ms is None:
+            # The event happened when the user started speaking, not when the sentence ends.
+            self._speech_start_ms = self.player.position()
+        if text:
+            self._show_voice_status(f"● «{text}»")
+
+    def _on_voice_error(self, message):
+        if self._voice_listening():
+            self.voice_session = False
+            self.voice_btn.setChecked(False)
+            self._show_voice_status()
+            self.statusBar().showMessage(message, 6000)
+
+    def _on_voice_final(self, text):
+        if not self._voice_listening():
+            return
+        start, self._speech_start_ms = self._speech_start_ms, None
+        actions = self.voice_interpreter.interpret(text)
+        if not actions:
+            self._show_voice_status(f"● No he entendido «{text}»")
+            return
+        self._show_voice_status()
+        for action in actions:
+            if action.kind == PAUSE:
+                self.player.pause()
+            elif action.kind == PLAY:
+                self.player.play()
+            elif action.kind == UNDO:
+                self.undo_stack.undo()
+            elif action.kind == CHOOSE:
+                element = next((e for e in self.dashboard.event_buttons() if e.label == action.value), None)
+                if element is not None:
+                    self._tag_by_voice(element, start)
+                return  # the dialog may have taken a while: later words are stale
+
+    def _tag_by_voice(self, element, position):
+        """Tag a spoken event; once its descriptors are saved, the video goes on if it was playing."""
+        was_playing = self.player.is_playing()
+        self.tag(element, position)
+        if was_playing and self.voice_session and not self.player.is_playing():
+            self.player.play()
 
     def _update_mode_label(self):
         if not hasattr(self, "work_panel"):

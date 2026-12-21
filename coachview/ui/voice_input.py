@@ -19,7 +19,7 @@ from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
-from ..core.voice import strip_accents, tokens
+from ..core.voice import strip_accents, substitutes, tokens
 
 MODEL_NAME = "vosk-model-small-es-0.42"
 MODEL_URL = f"https://alphacephei.com/vosk/models/{MODEL_NAME}.zip"
@@ -142,17 +142,20 @@ class VoiceInput(QObject):
                 QApplication.restoreOverrideCursor()
         return self._model
 
-    def known_words(self, texts) -> set[str]:
-        """Accent-free words of `texts` that the model can recognise."""
-        result = set()
+    def vocabulary(self, texts):
+        """(known, aliases) for the words of `texts`: the accent-free words the model can
+        recognise, and {unknown word: known word to say instead} (see core.voice.substitutes)."""
         model = self.model()
-        for text in texts:
-            for word in str(text).lower().replace("·", " ").split():
-                plain = strip_accents(word).strip(".,;:()º")
-                if plain and not plain.isdigit() and plain.isalpha():
-                    if model.vosk_model_find_word(word.strip(".,;:()º")) >= 0 or model.vosk_model_find_word(plain) >= 0:
-                        result.update(tokens(plain))
-        return result
+
+        def known(word):
+            return model.vosk_model_find_word(word) >= 0
+
+        words = {w for text in texts for w in tokens(str(text)) if not w.isdigit()}
+        # The model spells with accents ("éxito"): try the label's own spelling too.
+        spelled = {strip_accents(w): w for text in texts for w in str(text).lower().split()}
+        found = {w for w in words if known(w) or known(spelled.get(w, w).strip(".,;:()º·"))}
+        aliases = substitutes(words - found, known)
+        return found | set(aliases.values()), aliases
 
     # --- listening --------------------------------------------------------------
 

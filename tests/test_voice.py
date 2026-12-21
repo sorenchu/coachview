@@ -2,7 +2,8 @@
 
 import unittest
 
-from coachview.core.voice import ACCEPT, CANCEL, CHOOSE, CLEAR, Interpreter, number_words, spoken, targets_from, tokens
+from coachview.core.voice import (ACCEPT, CANCEL, CHOOSE, CLEAR, PAUSE, PLAY, PLAYER_COMMANDS, UNDO, Interpreter, Target,
+                                  number_words, spoken, substitutes, targets_from, tokens)
 from coachview.models.dashboard import default_dashboard
 
 # Words of the default dashboard that the small Spanish Vosk model does not know.
@@ -92,6 +93,37 @@ class InterpretTest(unittest.TestCase):
         self.assertIn("zona medio campo", phrases)
         self.assertIn("listo", phrases)
         self.assertIn("nueve medio de melé", phrases)
+
+
+class TaggingTest(unittest.TestCase):
+    """Saying an event of the dashboard in the main window."""
+
+    def setUp(self):
+        labels = [e.label for e in default_dashboard().event_buttons()]
+        words = {w for label in labels for w in tokens(label)}
+        vocabulary = (words - UNKNOWN) | {"placa", "touch", "mel"}
+        self.vocabulary = vocabulary
+        self.aliases = substitutes(words, vocabulary.__contains__)
+        self.events = Interpreter([Target("Evento", labels)], vocabulary.__contains__, PLAYER_COMMANDS, self.aliases)
+
+    def test_unknown_words_are_said_by_their_beginning(self):
+        self.assertEqual(self.aliases, {"placaje": "placa", "touche": "touch", "mele": "mel"})
+        phrases = self.events.phrases(with_names=False)
+        self.assertIn("placa", phrases)
+        self.assertIn("placa fallado", phrases)
+        self.assertNotIn("evento", phrases)
+
+    def test_events(self):
+        self.assertEqual(chosen(self.events.interpret("placa")), [("Evento", "Placaje")])
+        self.assertEqual(chosen(self.events.interpret("placa fallado")), [("Evento", "Placaje fallado")])
+        self.assertEqual(chosen(self.events.interpret("golpe de castigo")), [("Evento", "Golpe de castigo")])
+        self.assertEqual(chosen(self.events.interpret("touch")), [("Evento", "Touche")])
+
+    def test_player_commands(self):
+        self.assertEqual([a.kind for a in self.events.interpret("pausa")], [PAUSE])
+        self.assertEqual([a.kind for a in self.events.interpret("continuar")], [PLAY])
+        self.assertEqual([a.kind for a in self.events.interpret("deshacer")], [UNDO])
+        self.assertEqual(self.events.interpret("listo"), [])  # dialog commands do not apply here
 
 
 if __name__ == "__main__":

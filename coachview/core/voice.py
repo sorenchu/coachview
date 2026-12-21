@@ -10,8 +10,12 @@ to the labels. `interpret()` maps that text to actions:
   fills a number descriptor;
 * "quitar zona" clears a descriptor; "listo" / "guardar" / "aceptar" save; "cancelar" skips.
 
-Words the recogniser does not know (its `known` predicate) are left out of the labels, so
-"Medio de melé" is still found from "medio" when the model has no "melé".
+Words the recogniser does not know (its `known` predicate) are replaced by a known word
+they start with ("placaje" → "placa", "touche" → "touch", see `substitutes()`), or left out
+of the labels, so "Medio de melé" is still found from "medio".
+
+The same interpreter, with other commands, tags events from the main window: "placaje",
+"golpe de castigo"; "pausa" / "continuar" control the video and "deshacer" undoes.
 """
 
 import re
@@ -24,10 +28,20 @@ ACCEPT = "accept"
 CANCEL = "cancel"
 CLEAR = "clear"
 CHOOSE = "choose"
+PAUSE = "pause"
+PLAY = "play"
+UNDO = "undo"
 
 ACCEPT_WORDS = ("listo", "guardar", "aceptar", "vale")
 CANCEL_WORDS = ("cancelar", "omitir")
 CLEAR_WORDS = ("quitar", "borrar")
+
+# Commands of the descriptor dialog, and of the main window (tagging by voice).
+DIALOG_COMMANDS = {**{w: ACCEPT for w in ACCEPT_WORDS}, **{w: CANCEL for w in CANCEL_WORDS}}
+PLAYER_COMMANDS = {"pausa": PAUSE, "para": PAUSE, "stop": PAUSE, "alto": PAUSE,
+                   "continuar": PLAY, "continua": PLAY, "sigue": PLAY, "seguir": PLAY, "play": PLAY,
+                   "deshacer": UNDO}
+MIN_SUBSTITUTE = 3   # letters of the shortest known word that may stand for an unknown one
 
 # Ignored when matching (articles, prepositions and "número" in labels such as "Nº 8").
 STOPWORDS = {"de", "del", "la", "el", "los", "las", "a", "al", "en", "y", "numero", "n", "no"}
@@ -119,24 +133,45 @@ def targets_from(descriptors) -> list[Target]:
                    getattr(d, "min_value", 0), getattr(d, "max_value", 0)) for d in descriptors]
 
 
-def _content(words, known=None) -> list[str]:
+def substitutes(words, known) -> dict:
+    """{unknown word: the longest known word it starts with} ("placaje" → "placa").
+
+    Said aloud, the unknown word sounds like that beginning, and the recogniser (limited
+    to the dialog's phrases) returns it."""
+    result = {}
+    for word in words:
+        if word.isdigit() or known(word):
+            continue
+        for n in range(len(word) - 1, MIN_SUBSTITUTE - 1, -1):
+            if known(word[:n]):
+                result[word] = word[:n]
+                break
+    return result
+
+
+def _content(words, known=None, aliases=None) -> list[str]:
+    if aliases:
+        words = [aliases.get(w, w) for w in words]
     return [w for w in words if w not in STOPWORDS and (known is None or w.isdigit() or known(w))]
 
 
 class Interpreter:
     """Matches recognised text against the descriptors of one dialog."""
 
-    def __init__(self, targets, known=None):
+    def __init__(self, targets, known=None, commands=None, aliases=None):
         self.targets = list(targets)
-        # `known(word)` (accent-free) tells whether the recogniser can produce a word.
+        # `known(word)` (accent-free) tells whether the recogniser can produce a word;
+        # `aliases` {unknown: known} are said in its place (see substitutes()).
         self.known = known
-        self.names = [(t, _content(tokens(t.name), known)) for t in self.targets]
+        self.aliases = dict(aliases or {})
+        self.commands = dict(DIALOG_COMMANDS if commands is None else commands)
+        self.names = [(t, _content(tokens(t.name), known, self.aliases)) for t in self.targets]
         self.options = []    # (target, label, content tokens)
         for t in self.targets:
             if t.kind == NUMBER:
                 continue
             for label in t.options:
-                words = _content(tokens(label), known)
+                words = _content(tokens(label), known, self.aliases)
                 if words:
                     self.options.append((t, label, words))
                 if len(words) > 1 and words[0].isdigit():
@@ -145,21 +180,26 @@ class Interpreter:
 
     # --- recogniser vocabulary --------------------------------------------------
 
-    def phrases(self) -> list[str]:
+    def phrases(self, with_names=True) -> list[str]:
         """Phrases for the recogniser's grammar (labels as said, with and without the descriptor name)."""
         result = set()
         for t in self.targets:
-            name = spoken(t.name)
-            result.add(name)
-            result.add(f"{CLEAR_WORDS[0]} {name}")
-            values = ([spoken(o) for o in t.options] if t.kind != NUMBER
+            name = self._say(t.name)
+            if with_names:
+                result.add(name)
+                result.add(f"{CLEAR_WORDS[0]} {name}")
+            values = ([self._say(o) for o in t.options] if t.kind != NUMBER
                       else [number_words(n) for n in range(t.minimum, t.maximum + 1)])
             for value in values:
                 result.add(value)
-                result.add(f"{name} {value}")
-        result.update(ACCEPT_WORDS)
-        result.update(CANCEL_WORDS)
+                if with_names:
+                    result.add(f"{name} {value}")
+        result.update(self.commands)
         return sorted(result)
+
+    def _say(self, label):
+        words = spoken(label).split()
+        return " ".join(self.aliases.get(strip_accents(w), w) for w in words)
 
     # --- matching ---------------------------------------------------------------
 
@@ -171,15 +211,11 @@ class Interpreter:
         i = 0
         while i < len(words):
             word = words[i]
-            if word in ACCEPT_WORDS:
-                actions.append(Action(ACCEPT))
+            if word in self.commands:
+                actions.append(Action(self.commands[word]))
                 i += 1
                 continue
-            if word in CANCEL_WORDS:
-                actions.append(Action(CANCEL))
-                i += 1
-                continue
-            if word in CLEAR_WORDS:
+            if word in CLEAR_WORDS and DIALOG_COMMANDS.keys() & self.commands.keys():
                 target, length = self._name_at(words, i + 1)
                 if target is not None:
                     actions.append(Action(CLEAR, target.name))

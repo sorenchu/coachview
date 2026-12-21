@@ -102,7 +102,7 @@ class CustomRow(QWidget):
 
 class DescriptorDialog(QDialog):
     def __init__(self, dashboard, events, auto_close=False, other_locations=(), usage=None, parent=None,
-                 voice=None, voice_key="F2"):
+                 voice=None, voice_key="F2", listen=False):
         super().__init__(parent)
         self.voice = voice          # ui.voice_input.VoiceInput, or None
         self.voice_key = voice_key or "F2"
@@ -169,6 +169,9 @@ class DescriptorDialog(QDialog):
 
         if self.voice is not None and self.descriptors:
             layout.addWidget(self._voice_row())
+            if listen and self.voice.available():
+                # Tagged by voice: keep listening for the descriptors as soon as the dialog shows.
+                QTimer.singleShot(0, lambda: self.voice_button.setChecked(True))
 
         self.auto_close = QCheckBox("Cerrar al completar todos los descriptores del tablero")
         self.auto_close.setChecked(auto_close)
@@ -302,8 +305,8 @@ class DescriptorDialog(QDialog):
             return False
         try:
             labels = [d.label for d in self.descriptors] + [o.label for d in self.descriptors for o in d.options]
-            known = self.voice.known_words(labels)
-            self.interpreter = Interpreter(targets_from(self.descriptors), lambda word: word in known)
+            known, aliases = self.voice.vocabulary(labels)
+            self.interpreter = Interpreter(targets_from(self.descriptors), known.__contains__, aliases=aliases)
             self.voice.final.connect(self._on_speech)
             self.voice.partial.connect(self._on_partial)
             self.voice.error.connect(self._on_voice_error)
