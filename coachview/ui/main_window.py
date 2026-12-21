@@ -166,6 +166,8 @@ class MainWindow(QMainWindow):
         self._speech_start_ms = None    # video time when the current utterance began
         self.voice_interpreter = None
         self.selected_event_id = None
+        self._editing_event = False     # the dashboard shows the selected event's descriptors
+        self._selecting_tagged = False
         self.editor = None
         self.stats_window = None
         self.dashboard_manager = None
@@ -375,6 +377,7 @@ class MainWindow(QMainWindow):
         self.work_panel.modeChanged.connect(self.set_mode)
         self.work_dock = self._dock("Estadísticas y dibujo", self.work_panel, Qt.RightDockWidgetArea, "work")
         self.work_panel.set_event_count(0)
+        self.work_panel.editingFinished.connect(self.finish_editing)
 
         self.matrix = MatrixWidget(self.events, lambda: self.dashboard)
         self.matrix_dock = self._dock("Matriz de eventos", self.matrix, Qt.BottomDockWidgetArea, "matrix")
@@ -488,6 +491,8 @@ class MainWindow(QMainWindow):
         self._key_action("Shift+Left", lambda: self.seek_relative(-1))
         self._key_action("Shift+Right", lambda: self.seek_relative(1))
         self._key_action("F11", self.toggle_fullscreen, "Pantalla completa")
+        self.escape_action = self._key_action(Qt.Key_Escape, self.finish_editing, "Terminar de editar el evento")
+        self.escape_action.setEnabled(False)
         self._rebuild_mode_shortcut()
         self._rebuild_voice_shortcut()
 
@@ -529,7 +534,7 @@ class MainWindow(QMainWindow):
         self.panel.qualifierChosen.connect(self._on_qualifier)
         self.panel.locationChosen.connect(self._on_location)
 
-        self.events.eventTagged.connect(self.event_list.select_event)
+        self.events.eventTagged.connect(self._select_tagged)
         self.events.eventsChanged.connect(self._show_selected_event)
         self.event_list.eventSelected.connect(self._on_event_selected)
         self.event_list.eventActivated.connect(self.activate_event)
@@ -1034,15 +1039,35 @@ class MainWindow(QMainWindow):
         else:
             self.recording_label.setText("")
 
+    def _select_tagged(self, event_id):
+        """A new event is selected (Delete, undo, descriptor hotkeys) but not edited: the
+        dashboard keeps showing only the event buttons."""
+        self._selecting_tagged = True
+        try:
+            self.event_list.select_event(event_id)
+        finally:
+            self._selecting_tagged = False
+
+    def finish_editing(self):
+        """Back to analysing: deselect the event, the dashboard shows only the event buttons."""
+        self.event_list.tree.clearSelection()
+        self._on_event_selected(None)
+
     def _on_event_selected(self, event_id):
         self.selected_event_id = event_id
+        self._editing_event = event_id is not None and not self._selecting_tagged
         self._show_selected_event()
         self._update_edit_actions()
 
     def _show_selected_event(self):
         event = self.events.event(self.selected_event_id) if self.selected_event_id else None
         others = [e.location for e in self.events.events() if e.location and e is not event]
-        self.panel.show_event(event, others)
+        self.panel.show_event(event, others, editing=self._editing_event)
+        editing = event is not None and self._editing_event
+        self.work_panel.set_editing(f"✏️ Editando <b>{event.category}</b> · {format_time(event.start_ms)}"
+                                    if editing else None)
+        # Esc ends the editing; only then, so it still reaches the drawing tools otherwise.
+        self.escape_action.setEnabled(editing)
 
     def _on_qualifier(self, name, value):
         if self.selected_event_id:

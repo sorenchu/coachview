@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
     QHBoxLayout,
+    QLabel,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -103,6 +104,7 @@ class WorkPanel(QWidget):
     """Mode switch on top and, below, the page of the current mode."""
 
     modeChanged = Signal(str)
+    editingFinished = Signal()   # "Terminar" on the bar of the event being edited
 
     def __init__(self, dashboard, events, tools, style, actions, drawings, parent=None):
         super().__init__(parent)
@@ -120,6 +122,22 @@ class WorkPanel(QWidget):
         stats.setContentsMargins(0, 0, 0, 0)
         stats.setSpacing(6)
         stats.addWidget(self.stats_switch)
+        # Shown while an event is being edited (its descriptors appear on the dashboard).
+        self.editing_bar = QFrame()
+        self.editing_bar.setStyleSheet("QFrame { background: rgba(10,132,255,0.15); border-radius: 6px; }"
+                                       "QLabel { background: transparent; }")
+        bar = QHBoxLayout(self.editing_bar)
+        bar.setContentsMargins(8, 4, 4, 4)
+        self.editing_label = QLabel()
+        self.editing_label.setWordWrap(True)
+        done = QPushButton("Terminar (Esc)")
+        done.setFocusPolicy(Qt.NoFocus)
+        done.setToolTip("Dejar de editar: el tablero vuelve a mostrar solo los eventos")
+        done.clicked.connect(self.editingFinished)
+        bar.addWidget(self.editing_label, 1)
+        bar.addWidget(done)
+        self.editing_bar.hide()
+        stats.addWidget(self.editing_bar)
         stats.addWidget(self.stats_pages, 1)
 
         # Dibujo: tools, style and drawing actions (scrollable if the panel is short), then the drawings.
@@ -170,6 +188,12 @@ class WorkPanel(QWidget):
 
     def set_dashboard_name(self, text):
         self.stats_switch.buttons[0].setToolTip(text)
+
+    def set_editing(self, text):
+        """`text` describes the event being edited; None hides the bar."""
+        self.editing_bar.setVisible(bool(text))
+        if text:
+            self.editing_label.setText(text)
 
     def set_event_count(self, count):
         self.stats_switch.buttons[1].setText(f"Eventos ({count})")

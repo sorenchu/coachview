@@ -69,6 +69,8 @@ class EventListWidget(QWidget):
         self.tree.headerItem().setToolTip(4, "Tiene posición en el campo")
         self.tree.headerItem().setToolTip(5, "Dibujos adjuntos")
         self.tree.itemSelectionChanged.connect(self._on_selection)
+        # Clicking the event that is already selected (just tagged) also opens it for editing.
+        self.tree.itemClicked.connect(lambda *_: self._on_selection())
         self.tree.itemDoubleClicked.connect(lambda item, _c: self.eventActivated.emit(item.data(0, Qt.UserRole)))
         self.tree.customContextMenuRequested.connect(self._context_menu)
 

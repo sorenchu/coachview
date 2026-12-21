@@ -198,6 +198,7 @@ class DashboardPanel(QWidget):
         self._event = None
         self._recording_ids = set()
         self._placed = []            # (element, widget) in design coordinates
+        self._headers = set()        # ids of section labels that only head descriptors
         self.design_size = QSize(0, 0)
         self.scale = (1.0, 1.0)
 
@@ -210,18 +211,30 @@ class DashboardPanel(QWidget):
         self._recording_ids = set()
         self.pitch = None
         self._placed = []
-        width = height = 0
         for element in dashboard.elements:
             widget = self._build(element)
             widget.setParent(self)
             widget.show()
             self._placed.append((element, widget))
-            width = max(width, element.x + element.w)
-            height = max(height, element.y + element.h)
-        self.design_size = QSize(width + 4, height + 4)
-        self.apply_scale(*self.scale)
+        self._headers = descriptor_headers(dashboard.elements)
+        self.design_size = QSize(0, 0)
         self.show_event(self._event)
         self.layoutChanged.emit()
+
+    def _update_design_size(self) -> bool:
+        """Size of the visible part of the dashboard (descriptors hidden while no event is
+        being edited, so the event buttons get the room). True if it changed."""
+        width = height = 0
+        for element, widget in self._placed:
+            if not widget.isHidden():
+                width = max(width, element.x + element.w)
+                height = max(height, element.y + element.h)
+        size = QSize(width + 4, height + 4)
+        if size == self.design_size:
+            return False
+        self.design_size = size
+        self.apply_scale(*self.scale)
+        return True
 
     # --- fitting the dashboard to the available space -----------------------
 
@@ -309,20 +322,25 @@ class DashboardPanel(QWidget):
         label.setStyleSheet(f"color: {element.color}; font-weight: bold; border-bottom: 2px solid {element.color};")
         return label
 
-    def show_event(self, event, other_locations=()):
-        """Reflect the selected event's qualifiers. Descriptors need a selected event, and only
-        the ones that event asks for are shown."""
+    def show_event(self, event, other_locations=(), editing=True):
+        """Reflect the selected event's qualifiers. While analysing only the event buttons show;
+        editing an event (`editing`) shows the descriptors it asks for. A just-tagged event is
+        selected without editing: its descriptor hotkeys work, but the buttons stay hidden."""
         self._event = event
         source = self.dashboard.event_element(event) if event is not None else None
+        shown = event if editing else None
         for name, widget in self.descriptors.items():
-            widget.setEnabled(event is not None)
-            widget.setVisible(event is None or self.dashboard.applies(widget.element, source))
+            widget.setVisible(shown is not None and self.dashboard.applies(widget.element, source))
             widget.show_value(event.qualifiers.get(name) if event else None)
         if self.pitch is not None:
             pitch = self.dashboard.pitch()
-            self.pitch.setEnabled(event is not None)
-            self.pitch.setVisible(event is None or pitch is None or self.dashboard.applies(pitch, source))
+            self.pitch.setVisible(shown is not None and (pitch is None or self.dashboard.applies(pitch, source)))
             self.pitch.set_marker(event.location if event else None, other_locations)
+        for element, widget in self._placed:
+            if element.id in self._headers:
+                widget.setVisible(shown is not None)
+        if self._update_design_size():
+            self.layoutChanged.emit()
 
     def applies_to_selected(self, descriptor) -> bool:
         if self._event is None:
@@ -373,6 +391,24 @@ class DashboardPanel(QWidget):
         if button is not None:
             button.setDown(True)  # not animateClick(): that would emit clicked and tag twice
             QTimer.singleShot(150, lambda: button.setDown(False))
+
+
+def descriptor_headers(elements) -> set:
+    """Ids of the section labels whose section holds only descriptors or the pitch: the
+    nearest elements below the label, across its width, are all of that kind."""
+    result = set()
+    for label in elements:
+        if label.is_event or label.type in (DESCRIPTOR, PITCH):
+            continue
+        below = [e for e in elements if e is not label and e.y >= label.y + label.h - 2
+                 and e.x < label.x + label.w and e.x + e.w > label.x]
+        if not below:
+            continue
+        top = min(e.y for e in below)
+        nearest = [e for e in below if e.y <= top + 2]
+        if all(e.type in (DESCRIPTOR, PITCH) for e in nearest):
+            result.add(label.id)
+    return result
 
 
 class FittingScrollArea(QScrollArea):

@@ -40,18 +40,26 @@ export class DashboardPanel {
     this.pitch = null;
     this.recording.clear();
     this.placed = [];
-    let width = 0, height = 0;
     for (const element of dashboard?.elements || []) {
       const node = this.build(element);
       node.classList.add("dash-el");
       this.inner.append(node);
       this.placed.push({ element, node });
+    }
+    this.headers = descriptorHeaders(dashboard?.elements || []);
+    this.showEvent(this.event, this.others || []);
+  }
+
+  /** Size of the visible part (descriptors are hidden while no event is being edited). */
+  updateDesign() {
+    let width = 0, height = 0;
+    for (const { element, node } of this.placed) {
+      if (node.classList.contains("hidden")) continue;
       width = Math.max(width, element.x + element.w);
       height = Math.max(height, element.y + element.h);
     }
     this.design = { width: width + 4, height: height + 4 };
     this.fit();
-    this.showEvent(this.event, this.others || []);
   }
 
   fit() {
@@ -223,21 +231,24 @@ export class DashboardPanel {
     return node;
   }
 
-  /** Reflect the selected event: only its descriptors are shown, with its values. */
+  /** Reflect the selected event. While analysing (nothing selected) only the event buttons
+   *  show; selecting an event to edit shows the descriptors it asks for, with its values. */
   showEvent(event, others = []) {
     this.event = event;
     this.others = others;
     const source = event && this.dashboard ? eventElement(this.dashboard, event) : null;
     for (const [name, view] of this.descriptorViews) {
-      view.node.classList.toggle("disabled", !event);
-      view.node.classList.toggle("hidden", !!event && !applies(view.element, source));
+      view.node.classList.toggle("hidden", !event || !applies(view.element, source));
       view.show(event ? event.qualifiers[name] : null);
     }
     if (this.pitch) {
-      this.pitch.node.classList.toggle("disabled", !event);
-      this.pitch.node.classList.toggle("hidden", !!event && !applies(this.pitch.element, source));
+      this.pitch.node.classList.toggle("hidden", !event || !applies(this.pitch.element, source));
       this.pitch.show(event?.location || null, others);
     }
+    for (const { element, node } of this.placed || []) {
+      if (this.headers?.has(element.id)) node.classList.toggle("hidden", !event);
+    }
+    this.updateDesign();
   }
 
   /** `recordings`: Map element id -> start ms. Recording buttons show REC and the elapsed time. */
@@ -283,4 +294,20 @@ export class DashboardPanel {
     if (!this.event) return false;
     return applies(descriptor, eventElement(this.dashboard, this.event));
   }
+}
+
+/** Ids of the section labels whose section holds only descriptors or the pitch: the nearest
+ *  elements below the label, across its width, are all of that kind. */
+export function descriptorHeaders(elements) {
+  const result = new Set();
+  for (const label of elements) {
+    if (isEventElement(label) || label.type === DESCRIPTOR || label.type === PITCH) continue;
+    const below = elements.filter((e) => e !== label && e.y >= label.y + label.h - 2
+      && e.x < label.x + label.w && e.x + e.w > label.x);
+    if (!below.length) continue;
+    const top = Math.min(...below.map((e) => e.y));
+    const nearest = below.filter((e) => e.y <= top + 2);
+    if (nearest.every((e) => e.type === DESCRIPTOR || e.type === PITCH)) result.add(label.id);
+  }
+  return result;
 }
