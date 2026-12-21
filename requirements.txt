@@ -3,4 +3,6 @@ matplotlib>=3.8
 numpy>=1.26
 openpyxl>=3.1
 opencv-contrib-python-headless>=4.8
+# Dictado de descriptores por voz (opcional; el modelo de español se descarga la primera vez)
+vosk>=0.3.45
 # Exportación de clips: requiere el ejecutable ffmpeg/ffprobe en el PATH (sudo apt install ffmpeg)

@@ -56,6 +56,7 @@ from .work_panel import DRAW, STATS, WorkPanel
 from .video_library import VideoLibraryDialog
 from .dock_title import DockTitleBar
 from .video_window import VideoWindow
+from .voice_input import VoiceInput
 from .widgets import ElidedLabel
 
 VIDEO_FILTER = "Vídeos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v);;Todos los archivos (*)"
@@ -157,6 +158,7 @@ class MainWindow(QMainWindow):
         self._hotkeys = []
         self.mode = STATS
         self.mode_action = None
+        self.voice = None   # VoiceInput, created when a descriptor dialog first needs it
         self.selected_event_id = None
         self.editor = None
         self.stats_window = None
@@ -914,8 +916,11 @@ class MainWindow(QMainWindow):
             return
         ids = {e.id for e in events}
         others = [e.location for e in self.events.events() if e.location and e.id not in ids]
+        if self.voice is None:
+            self.voice = VoiceInput(self.app_settings, self)
         dialog = DescriptorDialog(self.dashboard, events, self.app_settings.get("descriptor_autoclose"), others,
-                                  self.events.qualifier_usage(), self)
+                                  self.events.qualifier_usage(), self, voice=self.voice,
+                                  voice_key=self.app_settings.get("voice_key"))
         accepted = dialog.exec()
         if dialog.single and dialog.auto_close.isChecked() != self.app_settings.get("descriptor_autoclose"):
             self.app_settings.update({"descriptor_autoclose": dialog.auto_close.isChecked()})

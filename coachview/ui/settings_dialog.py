@@ -182,6 +182,14 @@ class SettingsDialog(QDialog):
         form.addRow(self.ask_descriptors)
         self.descriptor_autoclose = QCheckBox("Cerrar esa ventana al completar todos los descriptores")
         form.addRow(self.descriptor_autoclose)
+        self.voice_key = QKeySequenceEdit()
+        self.voice_key.setMaximumSequenceLength(1)
+        self.voice_key.setClearButtonEnabled(True)
+        form.addRow("Dictar descriptores por voz:", self.voice_key)
+        note = QLabel("<small>En la ventana de descriptores, esta tecla (o el botón 🎤) activa el micrófono. "
+                      "Vacío = F2. La primera vez se descarga el modelo de voz en español (unos 40 MB).</small>")
+        note.setWordWrap(True)
+        form.addRow(note)
         return page
 
     def _export(self):
@@ -281,6 +289,7 @@ class SettingsDialog(QDialog):
         self.pause_on_tag.setChecked(get("pause_on_tag"))
         self.ask_descriptors.setChecked(get("ask_descriptors"))
         self.descriptor_autoclose.setChecked(get("descriptor_autoclose"))
+        self.voice_key.setKeySequence(QKeySequence(get("voice_key")))
         self.ffmpeg.setText(get("ffmpeg_path"))
         self._update_ffmpeg_status()
         self.crf.setValue(get("video_crf"))
@@ -316,6 +325,7 @@ class SettingsDialog(QDialog):
             "pause_on_tag": self.pause_on_tag.isChecked(),
             "ask_descriptors": self.ask_descriptors.isChecked(),
             "descriptor_autoclose": self.descriptor_autoclose.isChecked(),
+            "voice_key": self.voice_key.keySequence().toString() or "F2",
             "ffmpeg_path": self.ffmpeg.text().strip(),
             "video_crf": self.crf.value(),
             "video_preset": self.preset.currentText(),

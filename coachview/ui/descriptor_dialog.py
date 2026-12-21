@@ -8,6 +8,8 @@
 * With several events, a descriptor whose values differ shows "(varios valores)" and is
   left untouched unless you change it.
 * After tagging, this same dialog pops up (Enter saves, Esc skips).
+* With the microphone button (or its key, F2 by default) the descriptors can be dictated:
+  each option said is selected; "listo" saves and "cancelar" skips (see core.voice).
 """
 
 from PySide6.QtCore import Qt, QTimer
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.voice import ACCEPT, CANCEL, CHOOSE, CLEAR, Interpreter, targets_from
 from ..models.event import DURATION, format_time
 from ..models.dashboard import NUMBER
 from .dashboard_panel import NO_VALUE, button_style, number_spin, set_spin_value, spin_value
@@ -98,8 +101,12 @@ class CustomRow(QWidget):
 
 
 class DescriptorDialog(QDialog):
-    def __init__(self, dashboard, events, auto_close=False, other_locations=(), usage=None, parent=None):
+    def __init__(self, dashboard, events, auto_close=False, other_locations=(), usage=None, parent=None,
+                 voice=None, voice_key="F2"):
         super().__init__(parent)
+        self.voice = voice          # ui.voice_input.VoiceInput, or None
+        self.voice_key = voice_key or "F2"
+        self.interpreter = None
         events = events if isinstance(events, (list, tuple)) else [events]
         self.events = list(events)
         self.single = len(self.events) == 1
@@ -159,6 +166,9 @@ class DescriptorDialog(QDialog):
         scroll.setFrameShape(QScrollArea.NoFrame)
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
+
+        if self.voice is not None and self.descriptors:
+            layout.addWidget(self._voice_row())
 
         self.auto_close = QCheckBox("Cerrar al completar todos los descriptores del tablero")
         self.auto_close.setChecked(auto_close)
@@ -251,6 +261,112 @@ class DescriptorDialog(QDialog):
                 shortcut = QShortcut(QKeySequence(option.hotkey), self)
                 shortcut.activated.connect(lambda n=name, o=option.label: self._toggle(n, o))
         return box
+
+    def _voice_row(self):
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 0, 0)
+        key = QKeySequence(self.voice_key).toString(QKeySequence.NativeText)
+        self.voice_button = QPushButton(f"🎤 Dictar ({key})")
+        self.voice_button.setCheckable(True)
+        self.voice_button.setAutoDefault(False)
+        self.voice_button.setToolTip("Di las opciones (p. ej. «éxito», «veintidós rival», «jugador nueve»); "
+                                     "«listo» guarda, «cancelar» omite, «quitar zona» borra un descriptor")
+        self.voice_button.toggled.connect(self._toggle_voice)
+        self.voice_status = QLabel()
+        self.voice_status.setWordWrap(True)
+        line.addWidget(self.voice_button)
+        line.addWidget(self.voice_status, 1)
+        if not self.voice.available():
+            self.voice_button.setEnabled(False)
+            self.voice_status.setText("<small>Para dictar, instala el paquete «vosk» "
+                                      "(pip install vosk).</small>")
+        else:
+            shortcut = QShortcut(QKeySequence(self.voice_key), self)
+            shortcut.activated.connect(self.voice_button.toggle)
+        return row
+
+    # --- dictation ----------------------------------------------------------
+
+    def _toggle_voice(self, on):
+        if on:
+            if not self._start_voice():
+                self.voice_button.blockSignals(True)
+                self.voice_button.setChecked(False)
+                self.voice_button.blockSignals(False)
+        else:
+            self._stop_voice()
+
+    def _start_voice(self) -> bool:
+        if not self.voice.ensure_model(self):
+            return False
+        try:
+            labels = [d.label for d in self.descriptors] + [o.label for d in self.descriptors for o in d.options]
+            known = self.voice.known_words(labels)
+            self.interpreter = Interpreter(targets_from(self.descriptors), lambda word: word in known)
+            self.voice.final.connect(self._on_speech)
+            self.voice.partial.connect(self._on_partial)
+            self.voice.error.connect(self._on_voice_error)
+            if not self.voice.start(self.interpreter.phrases()):
+                self._disconnect_voice()
+                return False
+        except Exception as exc:  # model or audio problems must not lose the event being tagged
+            self._disconnect_voice()
+            self.voice_status.setText(f"<span style='color:#c62828'>No se pudo iniciar el dictado: {exc}</span>")
+            return False
+        self.voice_status.setText("<b style='color:#c62828'>● Escuchando…</b>")
+        return True
+
+    def _stop_voice(self):
+        if self.voice is not None and self.interpreter is not None:
+            self._disconnect_voice()
+            self.voice.stop()
+            self.voice_status.setText("")
+
+    def _disconnect_voice(self):
+        for signal, slot in ((self.voice.final, self._on_speech), (self.voice.partial, self._on_partial),
+                             (self.voice.error, self._on_voice_error)):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _on_partial(self, text):
+        if text:
+            self.voice_status.setText(f"<b style='color:#c62828'>●</b> «{text}»")
+
+    def _on_voice_error(self, message):
+        self.voice_status.setText(f"<span style='color:#c62828'>{message}</span>")
+        self.voice_button.setChecked(False)
+
+    def _on_speech(self, text):
+        """One finished utterance: apply what was recognised."""
+        if self.interpreter is None:
+            return
+        filled = {name for name, value in self.state.items() if value not in (None, MIXED)}
+        actions = self.interpreter.interpret(text, filled)
+        done = []
+        for action in actions:
+            if action.kind == CHOOSE:
+                done.append(f"{action.name}: <b>{action.value}</b>")
+                self._choose(action.name, action.value)
+            elif action.kind == CLEAR:
+                done.append(f"{action.name}: —")
+                self._choose(action.name, None)
+            elif action.kind == ACCEPT:
+                self.accept()
+                return
+            elif action.kind == CANCEL:
+                self.reject()
+                return
+        if done:
+            self.voice_status.setText(f"<b style='color:#c62828'>●</b> «{text}» → " + " · ".join(done))
+        else:
+            self.voice_status.setText(f"<b style='color:#c62828'>●</b> No he entendido «{text}»")
+
+    def done(self, result):
+        self._stop_voice()  # the microphone never stays open after the dialog
+        super().done(result)
 
     def _custom_group(self):
         """Values for descriptors this event does not ask for: shown only if there are any."""
