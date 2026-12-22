@@ -180,6 +180,10 @@ class SettingsDialog(QDialog):
         form.addRow(self.pause_on_tag)
         self.ask_descriptors = QCheckBox("Mostrar la ventana de descriptores al etiquetar")
         form.addRow(self.ask_descriptors)
+        self.keep_video_front = QCheckBox("Con el vídeo en ventana aparte, mantenerlo en primer plano al etiquetar")
+        self.keep_video_front.setToolTip("La ventana de descriptores se abre sobre el vídeo y, al cerrarla, el vídeo "
+                                         "sigue delante. Si no, se trae al frente la ventana principal.")
+        form.addRow(self.keep_video_front)
         self.descriptor_autoclose = QCheckBox("Cerrar esa ventana al completar todos los descriptores")
         form.addRow(self.descriptor_autoclose)
         self.voice_key = QKeySequenceEdit()
@@ -290,6 +294,7 @@ class SettingsDialog(QDialog):
         self.after.setValue(get("point_after_ms") / 1000)
         self.pause_on_tag.setChecked(get("pause_on_tag"))
         self.ask_descriptors.setChecked(get("ask_descriptors"))
+        self.keep_video_front.setChecked(get("keep_video_front"))
         self.descriptor_autoclose.setChecked(get("descriptor_autoclose"))
         self.voice_key.setKeySequence(QKeySequence(get("voice_key")))
         self.ffmpeg.setText(get("ffmpeg_path"))
@@ -326,6 +331,7 @@ class SettingsDialog(QDialog):
             "point_after_ms": round(self.after.value() * 1000),
             "pause_on_tag": self.pause_on_tag.isChecked(),
             "ask_descriptors": self.ask_descriptors.isChecked(),
+            "keep_video_front": self.keep_video_front.isChecked(),
             "descriptor_autoclose": self.descriptor_autoclose.isChecked(),
             "voice_key": self.voice_key.keySequence().toString() or "F2",
             "ffmpeg_path": self.ffmpeg.text().strip(),

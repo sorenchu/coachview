@@ -962,13 +962,21 @@ class MainWindow(QMainWindow):
         if listening:  # the dialog takes the microphone, with its own phrases, and gives it back
             self._voice_in_dialog = True
             self.voice.stop()
+        # Over the separate video window, if so configured: closing the dialog then returns to the
+        # video (the window manager raises the dialog's parent), not to the main window.
+        video_front = (self.video_window is not None and self.video_window.isVisible()
+                       and self.app_settings.get("keep_video_front"))
+        parent = self.video_window if video_front else self
         dialog = DescriptorDialog(self.dashboard, events, self.app_settings.get("descriptor_autoclose"), others,
-                                  self.events.qualifier_usage(), self, voice=self._voice(),
+                                  self.events.qualifier_usage(), parent, voice=self._voice(),
                                   voice_key=self.voice_key(), listen=listening)
         try:
             accepted = dialog.exec()
         finally:
             self._voice_in_dialog = False
+            if video_front and self.video_window is not None:
+                self.video_window.raise_()
+                self.video_window.activateWindow()
             if self.voice_session:
                 self._listen_for_events()
         if dialog.single and dialog.auto_close.isChecked() != self.app_settings.get("descriptor_autoclose"):

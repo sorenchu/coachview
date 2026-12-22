@@ -54,6 +54,9 @@ OPTIONS = {
     "pause_on_tag": Option("tagging/pause_on_tag", True, bool),
     "ask_descriptors": Option("tagging/ask_descriptors", True, bool),
     "descriptor_autoclose": Option("tagging/descriptor_autoclose", False, bool),
+    # With the video in its own window, the descriptor dialog opens over it and the video
+    # stays in front afterwards (instead of bringing up the main window).
+    "keep_video_front": Option("tagging/keep_video_front", True, bool),
     "voice_key": Option("tagging/voice_key", "F2", str),          # dictate descriptors in their dialog
     # Export
     "ffmpeg_path": Option("export/ffmpeg_path", "", str),             # "" = search PATH
