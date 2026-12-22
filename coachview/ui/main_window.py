@@ -57,7 +57,7 @@ from .video_library import VideoLibraryDialog
 from .dock_title import DockTitleBar
 from .video_window import VideoWindow
 from .voice_input import VoiceInput
-from ..core.voice import CHOOSE, PAUSE, PLAY, PLAYER_COMMANDS, UNDO, Interpreter, Target
+from ..core.voice import CHOOSE, PAUSE, PLAY, PLAYER_COMMANDS, STOP, UNDO, Interpreter, Target
 from .widgets import ElidedLabel
 
 VIDEO_FILTER = "Vídeos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v);;Todos los archivos (*)"
@@ -1597,7 +1597,8 @@ class MainWindow(QMainWindow):
         self.voice_action = self._key_action(self.voice_key(), self.toggle_voice_session, "Dictado por voz")
         key = QKeySequence(self.voice_key()).toString(QKeySequence.NativeText)
         self.voice_btn.setToolTip(f"Dictado por voz ({key}): di un evento del tablero para etiquetarlo, "
-                                  "«pausa» o «continuar» para el vídeo, «deshacer» para quitar el último")
+                                  "«pausa» o «continuar» para el vídeo, «fin» para terminar una grabación, "
+                                  "«deshacer» para quitar el último")
 
     def toggle_voice_session(self):
         self.set_voice_session(not self.voice_session)
@@ -1627,7 +1628,10 @@ class MainWindow(QMainWindow):
             known, aliases = self.voice.vocabulary(labels)
             self.voice_interpreter = Interpreter([Target("Evento", labels)], known.__contains__,
                                                  PLAYER_COMMANDS, aliases)
-            ok = self.voice.start(self.voice_interpreter.phrases(with_names=False))
+            phrases = self.voice_interpreter.phrases(with_names=False)
+            phrases += [f"fin {self.voice_interpreter._say(e.label)}" for e in self.dashboard.event_buttons()
+                        if e.type == EVENT_TOGGLE]
+            ok = self.voice.start(phrases)
         except Exception as exc:  # audio or model problems: just leave voice off
             self.voice_session = False
             QMessageBox.warning(self, "Dictado por voz", f"No se pudo iniciar el dictado:\n{exc}")
@@ -1642,7 +1646,9 @@ class MainWindow(QMainWindow):
         self.voice_label.setVisible(self.voice_session)
         if self.voice_session:
             key = QKeySequence(self.voice_key()).toString(QKeySequence.NativeText)
-            self.voice_label.setText(text or f"● Escuchando: di un evento, «pausa» o «continuar»  ·  {key}: parar")
+            hint = "di un evento, «fin» para terminar la grabación" if self.events.recordings() \
+                else "di un evento, «pausa» o «continuar»"
+            self.voice_label.setText(text or f"● Escuchando: {hint}  ·  {key}: parar")
 
     def _voice_listening(self) -> bool:
         return self.voice_session and not self._voice_in_dialog and self.voice_interpreter is not None
@@ -1672,6 +1678,9 @@ class MainWindow(QMainWindow):
             self._show_voice_status(f"● No he entendido «{text}»")
             return
         self._show_voice_status()
+        if any(a.kind == STOP for a in actions):
+            self._stop_recording_by_voice([a.value for a in actions if a.kind == CHOOSE], start)
+            return
         for action in actions:
             if action.kind == PAUSE:
                 self.player.pause()
@@ -1683,7 +1692,24 @@ class MainWindow(QMainWindow):
                 element = next((e for e in self.dashboard.event_buttons() if e.label == action.value), None)
                 if element is not None:
                     self._tag_by_voice(element, start)
+                    self._show_voice_status()  # the hint mentions «fin» while recording
                 return  # the dialog may have taken a while: later words are stale
+
+    def _stop_recording_by_voice(self, labels, position):
+        """"fin" ends the recording named ("fin posesión propia") or, with no name, the last one started."""
+        recordings = self.events.recordings()
+        if not recordings:
+            self._show_voice_status("● No hay ninguna grabación en curso")
+            return
+        named = [e for e in self.dashboard.event_buttons() if e.label in labels and e.id in recordings]
+        if labels and not named:
+            self._show_voice_status(f"● «{labels[0]}» no se está grabando")
+            return
+        latest = max(recordings, key=recordings.get)
+        for element in named or [self.dashboard.element(latest)]:
+            if element is not None:
+                self._tag_by_voice(element, position)  # a recording button pressed again ends it
+        self._show_voice_status()
 
     def _tag_by_voice(self, element, position):
         """Tag a spoken event; once its descriptors are saved, the video goes on if it was playing."""

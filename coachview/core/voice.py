@@ -15,7 +15,8 @@ they start with ("placaje" → "placa", "touche" → "touch", see `substitutes()
 of the labels, so "Medio de melé" is still found from "medio".
 
 The same interpreter, with other commands, tags events from the main window: "placaje",
-"golpe de castigo"; "pausa" / "continuar" control the video and "deshacer" undoes.
+"golpe de castigo"; "pausa" / "continuar" control the video, "deshacer" undoes and "fin"
+(alone or with the event: "fin posesión propia") ends a recording event.
 """
 
 import re
@@ -31,6 +32,7 @@ CHOOSE = "choose"
 PAUSE = "pause"
 PLAY = "play"
 UNDO = "undo"
+STOP = "stop"        # end a recording event ("fin", "fin posesión propia")
 
 ACCEPT_WORDS = ("listo", "guardar", "aceptar", "vale")
 CANCEL_WORDS = ("cancelar", "omitir")
@@ -40,7 +42,9 @@ CLEAR_WORDS = ("quitar", "borrar")
 DIALOG_COMMANDS = {**{w: ACCEPT for w in ACCEPT_WORDS}, **{w: CANCEL for w in CANCEL_WORDS}}
 PLAYER_COMMANDS = {"pausa": PAUSE, "para": PAUSE, "stop": PAUSE, "alto": PAUSE,
                    "continuar": PLAY, "continua": PLAY, "sigue": PLAY, "seguir": PLAY, "play": PLAY,
-                   "deshacer": UNDO}
+                   "deshacer": UNDO,
+                   "fin": STOP, "terminar": STOP, "termina": STOP, "finalizar": STOP, "acabar": STOP,
+                   "acaba": STOP, "corta": STOP, "cortar": STOP}
 MIN_SUBSTITUTE = 3   # letters of the shortest known word that may stand for an unknown one
 
 # Ignored when matching (articles, prepositions and "número" in labels such as "Nº 8").

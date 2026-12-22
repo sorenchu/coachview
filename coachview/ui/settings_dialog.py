@@ -187,8 +187,8 @@ class SettingsDialog(QDialog):
         self.voice_key.setClearButtonEnabled(True)
         form.addRow("Dictado por voz:", self.voice_key)
         note = QLabel("<small>Esta tecla (o el botón 🎤) activa el micrófono en cualquier momento: di un evento "
-                      "del tablero para etiquetarlo, «pausa» o «continuar» para el vídeo y «deshacer» para quitar "
-                      "el último. En la ventana de descriptores, di sus opciones y «listo» (el vídeo sigue). "
+                      "del tablero para etiquetarlo, «pausa» o «continuar» para el vídeo, «fin» para terminar una "
+                      "grabación y «deshacer» para quitar el último. En la ventana de descriptores, di sus opciones y «listo» (el vídeo sigue). "
                       "Vacío = F2. La primera vez se descarga el modelo de voz en español (unos 40 MB).</small>")
         note.setWordWrap(True)
         form.addRow(note)

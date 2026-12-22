@@ -2,7 +2,7 @@
 
 import unittest
 
-from coachview.core.voice import (ACCEPT, CANCEL, CHOOSE, CLEAR, PAUSE, PLAY, PLAYER_COMMANDS, UNDO, Interpreter, Target,
+from coachview.core.voice import (ACCEPT, CANCEL, CHOOSE, CLEAR, PAUSE, PLAY, PLAYER_COMMANDS, STOP, UNDO, Interpreter, Target,
                                   number_words, spoken, substitutes, targets_from, tokens)
 from coachview.models.dashboard import default_dashboard
 
@@ -124,6 +124,13 @@ class TaggingTest(unittest.TestCase):
         self.assertEqual([a.kind for a in self.events.interpret("continuar")], [PLAY])
         self.assertEqual([a.kind for a in self.events.interpret("deshacer")], [UNDO])
         self.assertEqual(self.events.interpret("listo"), [])  # dialog commands do not apply here
+
+    def test_end_recording(self):
+        self.assertEqual([a.kind for a in self.events.interpret("fin")], [STOP])
+        actions = self.events.interpret("fin posesión propia")
+        self.assertEqual([(a.kind, a.value) for a in actions], [(STOP, None), (CHOOSE, "Posesión propia")])
+        actions = self.events.interpret("terminar posesión rival")
+        self.assertEqual([(a.kind, a.value) for a in actions], [(STOP, None), (CHOOSE, "Posesión rival")])
 
 
 if __name__ == "__main__":
