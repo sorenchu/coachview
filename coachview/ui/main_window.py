@@ -376,6 +376,9 @@ class MainWindow(QMainWindow):
                                     self.drawing_list)
         self.work_panel.modeChanged.connect(self.set_mode)
         self.work_dock = self._dock("Estadísticas y dibujo", self.work_panel, Qt.RightDockWidgetArea, "work")
+        # A side panel: docked above or below the video it would eat the video's height and make the
+        # window taller than small screens (then it cannot be maximized).
+        self.work_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
         self.work_panel.set_event_count(0)
         self.work_panel.editingFinished.connect(self.finish_editing)
 
@@ -770,6 +773,7 @@ class MainWindow(QMainWindow):
         if geometry and self.restoreGeometry(QByteArray.fromBase64(geometry.encode())):
             if state:
                 self.restoreState(QByteArray.fromBase64(state.encode()))
+                self._keep_work_dock_at_side()
             return
         screen = self.screen() or QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
@@ -781,6 +785,13 @@ class MainWindow(QMainWindow):
         self.move(available.left() + (available.width() - width) // 2, available.top() + (available.height() - height) // 2)
         if available.width() < 1500 or available.height() < 920:
             self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    def _keep_work_dock_at_side(self):
+        """Layouts saved before the side panel was restricted may have it above or below the video."""
+        if not self.work_dock.isFloating() and \
+                self.dockWidgetArea(self.work_dock) not in (Qt.LeftDockWidgetArea, Qt.RightDockWidgetArea):
+            self.addDockWidget(Qt.RightDockWidgetArea, self.work_dock)
+            self.resizeDocks([self.work_dock], [380], Qt.Horizontal)
 
     # --- video in its own window ------------------------------------------------
 
