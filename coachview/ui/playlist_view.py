@@ -165,7 +165,30 @@ class PlaylistWidget(QWidget):
         menu.addSeparator()
         menu.addAction("Ir al evento", lambda: self.eventActivated.emit(event_id))
         menu.addAction("▶ Reproducir desde aquí", lambda: self.play(index))
+        menu.addSeparator()
+        menu.addAction("Eliminar evento… (Supr)", lambda: self.delete_event(event_id))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def has_focus(self) -> bool:
+        return self.tree.hasFocus()
+
+    def delete_selected(self):
+        if self.selected_id():
+            self.delete_event(self.selected_id())
+
+    def delete_event(self, event_id):
+        """Delete the clip's event, after confirming (Ctrl+Z brings it back)."""
+        event = self.manager.event(event_id)
+        if event is None:
+            return
+        box = QMessageBox(QMessageBox.Question, "Eliminar evento",
+                          f"¿Eliminar el evento «{event.category}» de {format_time(event.start_ms)}?",
+                          QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.setInformativeText("Puedes recuperarlo con Deshacer (Ctrl+Z).")
+        box.button(QMessageBox.Yes).setText("Eliminar")
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() == QMessageBox.Yes:
+            self.manager.remove([event_id])
 
     def refresh(self):
         events = self.events()
