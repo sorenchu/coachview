@@ -29,6 +29,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from ..core.library import EDITABLE_FIELDS, DashboardLibrary, LibraryError, VideoLibrary
+from ..core.voice import DIALOG_COMMANDS, PLAYER_COMMANDS, Interpreter, Target
 from ..exporter.ffmpeg_wrapper import find_ffmpeg, probe
 from ..models import analysis
 from ..models.dashboard import Dashboard, DashboardError
@@ -47,6 +48,7 @@ class Server:
         self.media_dir = Path(media_dir) if media_dir else self.data_dir / "videos"
         self.media_dir.mkdir(parents=True, exist_ok=True)
         self.ffmpeg_path = ffmpeg_path
+        self.ca_path = None   # local certificate authority to install on the iPad (--https)
         self.lock = threading.RLock()
         self.videos = VideoLibrary(self.data_dir, ffmpeg_path)
         self.dashboards = DashboardLibrary(self.data_dir / "dashboards")
@@ -337,6 +339,17 @@ def build_routes(server: Server):
     async def list_jobs(request):
         return JSONResponse([j.to_dict() for j in server.jobs.jobs()])
 
+    async def interpret_voice(request):
+        """Text dictated on the iPad → actions, with the same rules as the desktop (core.voice)."""
+        body = await request.json()
+        return JSONResponse({"actions": interpret_dictation(body)})
+
+    async def ca_certificate(request):
+        if server.ca_path is None or not Path(server.ca_path).exists():
+            raise HTTPException(404, "Este servidor no usa un certificado propio")
+        return FileResponse(server.ca_path, media_type="application/x-x509-ca-cert",
+                            filename="CoachView-autoridad.crt")
+
     return [
         Route("/api/info", info),
         Route("/api/videos", list_videos),
@@ -353,6 +366,8 @@ def build_routes(server: Server):
         Route("/api/dashboards", list_dashboards),
         Route("/api/dashboards/{file}", get_dashboard),
         Route("/api/jobs", list_jobs),
+        Route("/api/voice/interpret", interpret_voice, methods=["POST"]),
+        Route("/ca.crt", ca_certificate),
         Route("/media/{id}", media),
         Mount("/", StaticFiles(directory=STATIC_DIR, html=True)),
     ]
@@ -363,11 +378,15 @@ def build_routes(server: Server):
 class PasswordMiddleware(BaseHTTPMiddleware):
     """HTTP Basic auth with a single shared password (any user name). Safari remembers it."""
 
+    PUBLIC = {"/ca.crt"}   # the certificate to install on the iPad is not secret
+
     def __init__(self, app, password: str):
         super().__init__(app)
         self.password = password.encode()
 
     async def dispatch(self, request, call_next):
+        if request.url.path in self.PUBLIC:
+            return await call_next(request)
         header = request.headers.get("authorization", "")
         if header.lower().startswith("basic "):
             try:
@@ -401,8 +420,34 @@ def _json_errors():
     return {HTTPException: http_error, LibraryError: library_error}
 
 
-def create_app(data_dir, media_dir=None, password="", ffmpeg_path="") -> Starlette:
+EVENT_TARGET = "Evento"
+
+
+def interpret_dictation(body: dict) -> list[dict]:
+    """`body`: {text, events: [labels], descriptors: [{name, options, kind, min, max}], filled: [names]}.
+
+    Events are always listened for; the descriptors are those of the event being edited, if any.
+    Each action: {kind: "event" | "choose" | "clear" | "accept" | "cancel" | "pause" | "play" |
+    "undo" | "stop", name, value}."""
+    targets = [Target(EVENT_TARGET, [str(label) for label in body.get("events", [])])]
+    for d in body.get("descriptors", []):
+        kind = d.get("kind") or "buttons"
+        targets.append(Target(str(d.get("name", "")), [str(o) for o in d.get("options", [])], kind,
+                              int(d.get("min") or 0), int(d.get("max") or 0)))
+    commands = dict(PLAYER_COMMANDS)
+    if len(targets) > 1:
+        commands.update(DIALOG_COMMANDS)
+    actions = Interpreter(targets, commands=commands).interpret(str(body.get("text", "")), set(body.get("filled", [])))
+    result = []
+    for action in actions:
+        kind = "event" if action.kind == "choose" and action.name == EVENT_TARGET else action.kind
+        result.append({"kind": kind, "name": action.name, "value": action.value})
+    return result
+
+
+def create_app(data_dir, media_dir=None, password="", ffmpeg_path="", ca_path=None) -> Starlette:
     server = Server(data_dir, media_dir, ffmpeg_path)
+    server.ca_path = ca_path
     middleware = [Middleware(NoCacheMiddleware)]
     if password:
         middleware.insert(0, Middleware(PasswordMiddleware, password=password))

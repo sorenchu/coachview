@@ -153,5 +153,54 @@ class PasswordTest(unittest.TestCase):
             self.assertEqual(client.get("/", headers={"Authorization": f"Basic {wrong}"}).status_code, 401)
 
 
+class VoiceAndCertificateTest(unittest.TestCase):
+    """Dictation from the iPad is interpreted on the server with the desktop's rules."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def interpret(self, client, text, **context):
+        response = client.post("/api/voice/interpret", json={"text": text, **context})
+        self.assertEqual(response.status_code, 200, response.text)
+        return [(a["kind"], a["name"], a["value"]) for a in response.json()["actions"]]
+
+    def test_events_commands_and_descriptors(self):
+        client = TestClient(create_app(self.tmp, password="x"), headers={
+            "Authorization": "Basic " + base64.b64encode(b"a:x").decode()})
+        events = ["Placaje", "Placaje fallado", "Golpe de castigo", "Posesión propia"]
+        # Safari writes the full word (no substitutes needed) and may write numbers in figures.
+        self.assertEqual(self.interpret(client, "Placaje", events=events), [("event", "Evento", "Placaje")])
+        self.assertEqual(self.interpret(client, "pausa", events=events), [("pause", None, None)])
+        self.assertEqual(self.interpret(client, "fin posesión propia", events=events),
+                         [("stop", None, None), ("event", "Evento", "Posesión propia")])
+        # "listo" only means something while an event's descriptors are being dictated.
+        self.assertEqual(self.interpret(client, "listo", events=events), [])
+        descriptors = [{"name": "Equipo", "options": ["Propio", "Rival"]},
+                       {"name": "Zona", "options": ["22 propia", "Medio campo", "22 rival"]},
+                       {"name": "Jugadores en touche", "options": [], "kind": "number", "min": 2, "max": 7}]
+        actions = self.interpret(client, "rival 22 rival jugadores en touche 5 listo", events=events,
+                                 descriptors=descriptors)
+        self.assertEqual(actions, [("choose", "Equipo", "Rival"), ("choose", "Zona", "22 rival"),
+                                   ("choose", "Jugadores en touche", "5"), ("accept", None, None)])
+
+    def test_certificate_is_public_and_only_with_https(self):
+        client = TestClient(create_app(self.tmp, password="x"))
+        self.assertEqual(client.get("/ca.crt").status_code, 404)   # no --https: nothing to install
+        self.assertEqual(client.get("/api/videos").status_code, 401)
+        if not shutil.which("openssl"):
+            self.skipTest("openssl no está instalado")
+        from coachview.web.tls import ensure_certificates
+        ca, cert, _key = ensure_certificates(self.tmp / "tls", ["localhost", "192.168.1.10"])
+        client = TestClient(create_app(self.tmp, password="x", ca_path=ca))
+        response = client.get("/ca.crt")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"BEGIN CERTIFICATE", response.content)
+        check = subprocess.run(["openssl", "verify", "-CAfile", str(ca), str(cert)], capture_output=True, text=True)
+        self.assertIn("OK", check.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
