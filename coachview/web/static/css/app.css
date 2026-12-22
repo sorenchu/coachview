@@ -135,6 +135,10 @@ button { touch-action: manipulation; cursor: pointer; -webkit-user-select: none;
   background: rgba(20, 20, 22, .86); font-size: 14px; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
 }
 .draw-hint { top: 10px; }
+.voice-hint { top: 52px; color: #ff6961; font-weight: 600; }
+.voice-hint .mode-dot { background: #ff453a; animation: voice-pulse 1.2s ease-in-out infinite; }
+@keyframes voice-pulse { 50% { opacity: .35; } }
+.icon-btn.listening { color: #fff; background: #ff3b30; }
 .clip-banner { bottom: 10px; }
 .draw-hint > span, .clip-banner > span { flex: 1; min-width: 0; }
 

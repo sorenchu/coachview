@@ -18,6 +18,15 @@ análisis empezado en el iPad se puede terminar en el ordenador y al revés.
 - **Etiquetado con el tablero**: eventos puntuales, con duración y de grabación
   (inicio/fin, con grupos exclusivos; mantén pulsado un botón que esté grabando para
   cancelarlo); descriptores en botones, desplegable o número; posición en el campo.
+  Mientras analizas, el tablero muestra solo los eventos; los descriptores aparecen al
+  editar uno (el recién etiquetado o el que selecciones).
+- **Dictado por voz** (necesita HTTPS, ver más abajo): el botón 🎤 o la tecla V activan
+  el micrófono. Di un evento del tablero («placaje», «golpe de castigo»), después sus
+  descriptores («rival éxito veintidós rival») y «listo»: el vídeo sigue si se estaba
+  reproduciendo. También «pausa», «continuar», «deshacer» y «fin» (o «fin posesión
+  propia») para terminar un evento de grabación. Usa el reconocimiento de voz del propio
+  iPad, que según el modelo puede necesitar internet; lo dicho se interpreta en el
+  servidor con las mismas reglas que el escritorio.
 - **Eventos**: lista filtrable, ajustar el inicio y el final a la posición actual, ver un
   clip o reproducir seguidos todos los eventos de una categoría.
 - **Dos modos de trabajo** en el panel lateral, **Estadísticas** (tablero y eventos) y
@@ -49,11 +58,11 @@ git clone <url-del-repositorio> ~/CoachView
 cd ~/CoachView
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-web.txt
-.venv/bin/python -m coachview.web --password "una-contraseña"
+.venv/bin/python -m coachview.web --password "una-contraseña" --https
 ```
 
 El programa muestra la dirección que hay que abrir en el iPad, por ejemplo
-`http://192.168.1.50:8000`. El iPad pide la contraseña la primera vez (el usuario da
+`https://192.168.1.50:8000`. El iPad pide la contraseña la primera vez (el usuario da
 igual) y la recuerda.
 
 Para que arranque solo al encender la Raspberry, sigue los pasos de
@@ -67,6 +76,25 @@ Opciones útiles:
 | `--media-dir` | dónde se guardan los vídeos subidos (por defecto `<data-dir>/videos`) |
 | `--password` | contraseña de acceso (o la variable `COACHVIEW_PASSWORD`) |
 | `--port` | puerto (por defecto 8000) |
+| `--https` | HTTPS con un certificado propio (lo necesita el dictado por voz) |
+| `--cert` / `--key` | HTTPS con otro certificado, p. ej. el de `tailscale cert` |
+
+## HTTPS y certificado (para el dictado por voz)
+
+Safari solo deja usar el micrófono en páginas HTTPS. Con `--https` el servidor crea, la
+primera vez, una autoridad de certificación propia y un certificado para sus direcciones
+en la red (se guardan en `<data-dir>/tls`; el del servidor se renueva solo). Hay que
+decirle una vez al iPad que confíe en esa autoridad:
+
+1. En Safari abre `https://<dirección>:8000/ca.crt`. La primera vez Safari avisa de que
+   la conexión no es privada: **Mostrar detalles → visitar este sitio web**. Acepta
+   descargar el perfil.
+2. **Ajustes → Perfil descargado → Instalar** (pide el código del iPad).
+3. **Ajustes → General → Información → Ajustes de confianza de certificados**: activa
+   «CoachView (autoridad local)».
+
+Desde entonces Safari no vuelve a avisar, aunque cambie la dirección del servidor. Sin
+`--https` todo lo demás funciona igual; solo falta el dictado.
 
 ## En el iPad
 
@@ -93,7 +121,10 @@ aplicación.
 ## Compartir datos con la app de escritorio
 
 - **En el mismo ordenador**: arranca el servidor sin `--data-dir` y los dos usarán la
-  misma biblioteca.
+  misma biblioteca: el iPad ve los vídeos que ya tienes en el escritorio, sin subirlos,
+  porque el servidor los lee de su carpeta (el portátil tiene que estar encendido y en la
+  misma red). Los MP4/MOV con H.264 o HEVC se reproducen tal cual; otros formatos se
+  convierten la primera vez.
 - **Raspberry Pi y ordenador**: comparte la carpeta de vídeos de la Raspberry (Samba o
   NFS) y abre los vídeos desde ahí en el escritorio. El análisis está junto a cada vídeo,
   así que ambos lo ven.

@@ -8,7 +8,7 @@ import {
 } from "./geometry.js";
 import { icon } from "./icons.js";
 import {
-  DESCRIPTOR, EVENT_TOGGLE, applies, clipRange, descriptorsFor, drawingsFor, eventElement, newDocument,
+  DESCRIPTOR, EVENT_TOGGLE, applies, clipRange, descriptorsFor, drawingsFor, eventElement, isEventElement, newDocument,
   pitchElement, recordingEvent, sortEvents, tagEvent, videoInfo,
 } from "./model.js";
 import { Overlay } from "./overlay.js";
@@ -16,6 +16,7 @@ import { Player } from "./player.js";
 import { Timeline } from "./timeline.js";
 import { TOOLS, ToolController } from "./tools.js";
 import { debounce, dialog, el, fill, formatTime, keyLabel, menu, normalizeKey, prefs, toast } from "./util.js";
+import { Dictation } from "./voice.js";
 
 const COLORS = ["#ff3b30", "#ffcc00", "#ffffff", "#0a84ff", "#34c759", "#ff9500", "#af52de", "#000000"];
 const WIDTHS = [2, 4, 6, 9];
@@ -29,6 +30,8 @@ const UNDO_LIMIT = 100;
 const SAVE_DELAY_MS = 1500;
 
 const DEFAULT_MODE_KEY = "Tab";
+// iPad keyboards have no F keys (the desktop uses F2); V is free in the default dashboards.
+const DEFAULT_VOICE_KEY = "V";
 /** Keys the analysis view already uses, so they cannot be the mode shortcut. */
 const RESERVED_KEYS = new Set([" ", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Escape", "Enter", "Backspace", "Delete"]);
 
@@ -81,9 +84,11 @@ export class AnalysisView {
     this.videoBox = el("div", { class: "video-box" }, this.videoNode, this.svgNode);
     this.hintNode = el("div", { class: "draw-hint hidden" });
     this.modeHint = el("div", { class: "draw-hint mode-hint" });
+    this.voiceHint = el("div", { class: "draw-hint voice-hint hidden" });
     this.clipBanner = el("div", { class: "clip-banner hidden" });
     this.loadingNode = el("div", { class: "stage-message hidden" });
-    this.stage = el("div", { class: "stage" }, this.videoBox, this.hintNode, this.modeHint, this.clipBanner, this.loadingNode);
+    this.stage = el("div", { class: "stage" }, this.videoBox, this.hintNode, this.modeHint, this.voiceHint,
+      this.clipBanner, this.loadingNode);
     new ResizeObserver(() => this.fitVideo()).observe(this.stage);
 
     // Drawing pane (right panel, "Dibujo" mode)
@@ -105,6 +110,7 @@ export class AnalysisView {
     this.timeNode = el("div", { class: "time" });
     this.speedButton = el("button", { class: "btn small", title: "Velocidad", onclick: () => this.cycleSpeed() }, "1×");
     this.soundButton = el("button", { class: "icon-btn", title: "Sonido", onclick: () => this.toggleMute() }, icon("sound"));
+    this.voiceButton = el("button", { class: "icon-btn", onclick: () => this.toggleVoice() }, icon("mic"));
     const seekStep = () => (prefs.get("seek_step_s", 5) || 5) * 1000;
     const transport = el("div", { class: "transport" },
       el("div", { class: "transport-buttons" },
@@ -113,7 +119,7 @@ export class AnalysisView {
         this.playButton,
         el("button", { class: "icon-btn", title: "Fotograma siguiente (→)", onclick: () => this.player.step(1) }, icon("stepfwd")),
         el("button", { class: "icon-btn", title: "Avanzar (Mayús+→)", onclick: () => this.player.seekRelative(seekStep()) }, icon("forward")),
-        this.timeNode, el("div", { class: "spacer" }), this.speedButton, this.soundButton),
+        this.timeNode, el("div", { class: "spacer" }), this.voiceButton, this.speedButton, this.soundButton),
       el("div", { class: "timeline" }));
     this.timeline = new Timeline(transport.querySelector(".timeline"), (ms, final) => {
       this.player.stopClips();
@@ -162,6 +168,7 @@ export class AnalysisView {
     this.bindOverlayPointer();
     this.renderStyleRow();
     this.renderModeHint();
+    this.buildVoice();
   }
 
   buildEventsPanel() {
@@ -249,6 +256,7 @@ export class AnalysisView {
   }
 
   reset() {
+    this.setVoice(false);
     this.save.flush();
     this.player?.stopClips();
     this.undoStack = [];
@@ -262,6 +270,7 @@ export class AnalysisView {
   }
 
   async close() {
+    this.setVoice(false);  // the microphone never stays on outside the analysis
     this.save.flush();
     if (this.saving) await this.saving;
     this.player.pause();
@@ -470,10 +479,10 @@ export class AnalysisView {
     return (this.doc?.events || []).filter((e) => e.location && e.id !== this.selectedEventId).map((e) => e.location);
   }
 
-  tag(element) {
+  tag(element, at = null) {
     if (!this.doc) return;
     if (!this.video?.playable) { toast("El vídeo todavía no se puede reproducir", { error: true }); return; }
-    const position = this.player.time;
+    const position = at ?? this.player.time;
     const duration = this.player.durationMs;
     if (element.type === EVENT_TOGGLE && !this.recordings.has(element.id)) {
       const closed = [];
@@ -636,6 +645,7 @@ export class AnalysisView {
   }
 
   renderEventBar() {
+    if (this.dictation) this.renderVoice();  // the voice hint says what is being dictated
     const event = this.selectedEvent();
     this.eventBar.classList.toggle("hidden", !event);
     if (!event) return;
@@ -976,10 +986,18 @@ export class AnalysisView {
         { name: "seek", label: "Salto de los botones ⏪ ⏩ (segundos)", type: "number", step: "1", min: "1", value: prefs.get("seek_step_s", 5), inputmode: "decimal" },
         { name: "pause", label: "Pausar el vídeo al etiquetar", type: "checkbox", value: prefs.get("pause_on_tag", true) },
         { name: "modeKey", label: "Atajo para cambiar de modo", type: "key", value: this.modeKey(), reset: DEFAULT_MODE_KEY,
-          help: "Alterna entre Estadísticas y Dibujo con el teclado del iPad.", validate: (key) => this.modeKeyProblem(key) },
+          help: "Alterna entre Estadísticas y Dibujo con el teclado del iPad.",
+          validate: (key) => (key === this.voiceKey() ? `${keyLabel(key)} ya activa el dictado.` : this.modeKeyProblem(key)) },
+        { name: "voiceKey", label: "Atajo del dictado por voz", type: "key", value: this.voiceKey(), reset: DEFAULT_VOICE_KEY,
+          help: "Activa o desactiva el micrófono (también con el botón 🎤). Necesita el servidor con --https.",
+          validate: (key) => (key === this.modeKey() ? `${keyLabel(key)} ya cambia de modo.` : this.modeKeyProblem(key)) },
       ],
     });
     if (!result) return;
+    if (result.voiceKey && result.voiceKey !== this.voiceKey()) {
+      prefs.set("voice_key", result.voiceKey);
+      this.renderVoice();
+    }
     if (result.modeKey && result.modeKey !== this.modeKey()) {
       prefs.set("mode_key", result.modeKey);
       this.renderModeHint();
@@ -1003,6 +1021,138 @@ export class AnalysisView {
     return null;
   }
 
+  // =============================================================================== voice
+
+  buildVoice() {
+    this.dictation = new Dictation();
+    this.voiceOn = false;
+    this.speechStartMs = null;   // video time when the current sentence began
+    this.voiceResume = false;    // the video was playing when an event was said: go on after "listo"
+    this.dictation.addEventListener("partial", (e) => this.onVoicePartial(e.detail));
+    this.dictation.addEventListener("final", (e) => this.onVoiceFinal(e.detail));
+    this.dictation.addEventListener("error", (e) => toast(e.detail, { error: true }));
+    this.dictation.addEventListener("state", (e) => { if (!e.detail && this.voiceOn) this.setVoice(false); });
+    this.renderVoice();
+  }
+
+  voiceKey() {
+    return prefs.get("voice_key", DEFAULT_VOICE_KEY) || DEFAULT_VOICE_KEY;
+  }
+
+  toggleVoice() { this.setVoice(!this.voiceOn); }
+
+  setVoice(on) {
+    if (!this.dictation || on === this.voiceOn) return;
+    if (on) {
+      if (!this.doc) return;
+      if (!this.dictation.start()) return;
+      this.voiceOn = true;
+    } else {
+      this.voiceOn = false;
+      this.dictation.stop();
+    }
+    this.speechStartMs = null;
+    this.renderVoice();
+  }
+
+  renderVoice(text = null) {
+    const key = keyLabel(this.voiceKey());
+    this.voiceButton.classList.toggle("listening", this.voiceOn);
+    this.voiceButton.title = this.voiceOn ? `Dejar de escuchar (${key})`
+      : `Dictado por voz (${key}): di un evento del tablero, sus descriptores y «listo»; «pausa», «continuar», «fin», «deshacer»`;
+    this.voiceHint.classList.toggle("hidden", !this.voiceOn);
+    if (!this.voiceOn) return;
+    const editing = this.selectedEvent();
+    const help = text || (editing ? `Di los descriptores de «${editing.category}» y «listo»`
+      : this.recordings.size ? "Di un evento, o «fin» para terminar la grabación"
+      : "Escuchando: di un evento, «pausa» o «continuar»");
+    this.voiceHint.replaceChildren(el("span", { class: "mode-dot" }), el("span", {}, help),
+      el("kbd", { class: "key-chip" }, key));
+  }
+
+  onVoicePartial(text) {
+    if (!this.voiceOn) return;
+    if (this.speechStartMs === null) this.speechStartMs = this.player.time;
+    this.renderVoice(`«${text}»`);
+  }
+
+  async onVoiceFinal(text) {
+    if (!this.voiceOn || !this.doc) return;
+    const start = this.speechStartMs ?? this.player.time;
+    this.speechStartMs = null;
+    const dashboard = this.doc.dashboard;
+    const editing = this.selectedEvent();
+    const descriptors = editing ? descriptorsFor(dashboard, editing).map((d) => ({
+      name: d.label, options: (d.options || []).map((o) => o.label), kind: d.display,
+      min: d.min_value ?? 0, max: d.max_value ?? 15,
+    })) : [];
+    let actions;
+    try {
+      ({ actions } = await api.interpretVoice({
+        text, descriptors, filled: editing ? Object.keys(editing.qualifiers || {}) : [],
+        events: (dashboard?.elements || []).filter(isEventElement).map((e) => e.label),
+      }));
+    } catch (error) {
+      toast(error.message, { error: true });
+      return;
+    }
+    if (!actions.length) { this.renderVoice(`No he entendido «${text}»`); return; }
+    if (actions.some((a) => a.kind === "stop")) {
+      this.stopRecordingByVoice(actions.filter((a) => a.kind === "event").map((a) => a.value), start);
+      this.renderVoice();
+      return;
+    }
+    for (const action of actions) {
+      if (action.kind === "event") {
+        const element = dashboard.elements.find((e) => e.label === action.value && isEventElement(e));
+        if (element) this.tagByVoice(element, start);
+        break; // later words are about the event just tagged, or stale
+      }
+      if (action.kind === "choose" || action.kind === "clear") {
+        if (this.selectedEvent()) this.setQualifier(action.name, action.kind === "clear" ? null : action.value);
+      } else if (action.kind === "accept" || action.kind === "cancel") {
+        this.finishVoiceEvent();
+        break;
+      } else if (action.kind === "pause") {
+        this.player.pause();
+      } else if (action.kind === "play") {
+        this.player.play();
+      } else if (action.kind === "undo") {
+        this.undo();
+      }
+    }
+    this.renderVoice();
+  }
+
+  tagByVoice(element, start) {
+    const wasPlaying = this.player.playing;
+    this.tag(element, start);
+    const event = this.selectedEvent();
+    const asks = event && event.category === element.label && descriptorsFor(this.doc.dashboard, event).length;
+    if (asks) {
+      this.voiceResume = this.voiceResume || wasPlaying;  // after "listo"
+    } else {
+      this.selectEvent(null);
+      if (wasPlaying && !this.player.playing) this.player.play();
+    }
+  }
+
+  /** "listo" / "cancelar": the event's descriptors are done; the video goes on if it was playing. */
+  finishVoiceEvent() {
+    this.selectEvent(null);
+    if (this.voiceResume && !this.player.playing) this.player.play();
+    this.voiceResume = false;
+  }
+
+  /** "fin" ends the recording named ("fin posesión propia") or, with no name, the last one started. */
+  stopRecordingByVoice(labels, at) {
+    if (!this.recordings.size) { toast("No hay ninguna grabación en curso"); return; }
+    const named = [...this.recordings.values()].filter((r) => labels.includes(r.element.label));
+    if (labels.length && !named.length) { toast(`«${labels[0]}» no se está grabando`); return; }
+    const latest = [...this.recordings.values()].reduce((a, b) => (b.start > a.start ? b : a));
+    for (const rec of named.length ? named : [latest]) this.tagByVoice(rec.element, at);
+  }
+
   // =============================================================================== keyboard
 
   onKey(event) {
@@ -1013,6 +1163,11 @@ export class AnalysisView {
     if (mod && key.toLowerCase() === "z") { event.preventDefault(); if (event.shiftKey) this.redo(); else this.undo(); return; }
     if (mod && key.toLowerCase() === "y") { event.preventDefault(); this.redo(); return; }
     if (mod || event.altKey) return;
+    if (normalizeKey(event) === this.voiceKey() && !this.panel.hotkeys().some((b) => b.key === this.voiceKey())) {
+      event.preventDefault();
+      this.toggleVoice();
+      return;
+    }
     if (normalizeKey(event) === this.modeKey() && !this.tools.busy()) {
       event.preventDefault();
       this.setDrawMode(!this.drawMode);

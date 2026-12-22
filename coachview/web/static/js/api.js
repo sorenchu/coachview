@@ -38,6 +38,7 @@ export const api = {
   opened: (id) => request("POST", `/api/videos/${id}/opened`),
   scan: () => request("POST", "/api/videos/scan"),
   jobs: () => request("GET", "/api/jobs"),
+  interpretVoice: (context) => request("POST", "/api/voice/interpret", context),
   analysis: (id) => request("GET", `/api/videos/${id}/analysis`),
   saveAnalysis: (id, document, revision, force = false) =>
     request("PUT", `/api/videos/${id}/analysis`, { document, revision, force }),

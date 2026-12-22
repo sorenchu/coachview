@@ -16,7 +16,8 @@ WorkingDirectory=/home/pi/CoachView
 Environment=COACHVIEW_PASSWORD=cambia-esta-contraseña
 # Carpeta de los vídeos subidos (por ejemplo, un disco USB montado en /mnt/videos)
 #Environment=COACHVIEW_MEDIA=/mnt/videos
-ExecStart=/home/pi/CoachView/.venv/bin/python -m coachview.web --port 8000
+# --https: necesario para el dictado por voz (instala /ca.crt en el iPad; ver docs/servidor-web.md)
+ExecStart=/home/pi/CoachView/.venv/bin/python -m coachview.web --port 8000 --https
 Restart=on-failure
 
 [Install]
