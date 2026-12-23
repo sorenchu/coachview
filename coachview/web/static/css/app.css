@@ -139,6 +139,15 @@ button { touch-action: manipulation; cursor: pointer; -webkit-user-select: none;
 .voice-hint .mode-dot { background: #ff453a; animation: voice-pulse 1.2s ease-in-out infinite; }
 @keyframes voice-pulse { 50% { opacity: .35; } }
 .icon-btn.listening { color: #fff; background: #ff3b30; }
+.descriptor-sheet { width: min(560px, 100%); outline: none; }
+.descriptor-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.descriptor-form .dash-desc { padding: 8px; font-size: 15px; }
+.descriptor-form .dash-option { min-height: 40px; }
+.descriptor-form .dash-pitch-box { height: 200px; }
+.descriptor-form .dash-pitch { width: 100%; height: 100%; }
+.sheet-voice { display: flex; align-items: center; gap: 8px; margin: -4px 0 10px; color: #ff6961; font-weight: 600; }
+.sheet-voice .mode-dot { background: #ff453a; animation: voice-pulse 1.2s ease-in-out infinite; }
+.sheet-backdrop { outline: none; }
 .clip-banner { bottom: 10px; }
 .draw-hint > span, .clip-banner > span { flex: 1; min-width: 0; }
 

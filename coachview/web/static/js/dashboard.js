@@ -233,20 +233,23 @@ export class DashboardPanel {
 
   /** Reflect the selected event. While analysing (nothing selected) only the event buttons
    *  show; selecting an event to edit shows the descriptors it asks for, with its values. */
-  showEvent(event, others = []) {
+  showEvent(event, others = [], editing = true) {
     this.event = event;
     this.others = others;
+    this.editing = editing;
     const source = event && this.dashboard ? eventElement(this.dashboard, event) : null;
+    // A just-tagged event whose descriptors are asked in the popup is selected without editing.
+    const shown = editing ? event : null;
     for (const [name, view] of this.descriptorViews) {
-      view.node.classList.toggle("hidden", !event || !applies(view.element, source));
+      view.node.classList.toggle("hidden", !shown || !applies(view.element, source));
       view.show(event ? event.qualifiers[name] : null);
     }
     if (this.pitch) {
-      this.pitch.node.classList.toggle("hidden", !event || !applies(this.pitch.element, source));
+      this.pitch.node.classList.toggle("hidden", !shown || !applies(this.pitch.element, source));
       this.pitch.show(event?.location || null, others);
     }
     for (const { element, node } of this.placed || []) {
-      if (this.headers?.has(element.id)) node.classList.toggle("hidden", !event);
+      if (this.headers?.has(element.id)) node.classList.toggle("hidden", !shown);
     }
     this.updateDesign();
   }
@@ -311,3 +314,35 @@ export function descriptorHeaders(elements) {
   }
   return result;
 }
+
+/**
+ * The descriptors (and pitch) of one event, laid out in a column for the popup shown after
+ * tagging (like the desktop's descriptor dialog). Uses the dashboard's own builders.
+ * callbacks: onQualifier(name, value), onLocation(x, y).
+ */
+export class DescriptorForm {
+  constructor(dashboard, event, callbacks) {
+    this.dashboard = dashboard;
+    this.event = event;
+    this.callbacks = callbacks;
+    this.descriptorViews = new Map();
+    this.pitch = null;
+    const source = eventElement(dashboard, event);
+    this.node = el("div", { class: "descriptor-form" });
+    for (const element of dashboard.elements || []) {
+      if (element.type === DESCRIPTOR && applies(element, source)) this.node.append(this.buildDescriptor(element));
+    }
+    for (const element of dashboard.elements || []) {
+      if (element.type === PITCH && applies(element, source)) this.node.append(this.buildPitch(element));
+    }
+  }
+
+  get empty() { return !this.descriptorViews.size && !this.pitch; }
+
+  show(qualifiers, location, others = []) {
+    for (const [name, view] of this.descriptorViews) view.show(qualifiers[name] ?? null);
+    this.pitch?.show(location || null, others);
+  }
+}
+DescriptorForm.prototype.buildDescriptor = DashboardPanel.prototype.buildDescriptor;
+DescriptorForm.prototype.buildPitch = DashboardPanel.prototype.buildPitch;

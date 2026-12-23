@@ -18,8 +18,10 @@ análisis empezado en el iPad se puede terminar en el ordenador y al revés.
 - **Etiquetado con el tablero**: eventos puntuales, con duración y de grabación
   (inicio/fin, con grupos exclusivos; mantén pulsado un botón que esté grabando para
   cancelarlo); descriptores en botones, desplegable o número; posición en el campo.
-  Mientras analizas, el tablero muestra solo los eventos; los descriptores aparecen al
-  editar uno (el recién etiquetado o el que selecciones).
+  Como en el escritorio, al etiquetar un evento con descriptores se abre una ventana para
+  rellenarlos (Intro guarda, Esc omite, también con sus teclas; se puede desactivar en
+  Ajustes del análisis). Mientras analizas, el tablero muestra solo los eventos; los
+  descriptores aparecen en él al editar un evento que selecciones en la lista.
 - **Dictado por voz** (necesita HTTPS, ver más abajo): el botón 🎤 o la tecla V activan
   el micrófono. Di un evento del tablero («placaje», «golpe de castigo»), después sus
   descriptores («rival éxito veintidós rival») y «listo»: el vídeo sigue si se estaba
@@ -94,7 +96,8 @@ decirle una vez al iPad que confíe en esa autoridad:
    «CoachView (autoridad local)».
 
 Desde entonces Safari no vuelve a avisar, aunque cambie la dirección del servidor. Sin
-`--https` todo lo demás funciona igual; solo falta el dictado.
+`--https` todo lo demás funciona igual; solo falta el dictado. Con `--https`, las direcciones antiguas con `http://`
+(y los iconos de la pantalla de inicio guardados así) se redirigen solas a `https://`.
 
 ## En el iPad
 

@@ -1,7 +1,7 @@
 // Analysis view: video + drawings + tagging dashboard + event list, with undo and autosave.
 
 import { api, ApiError } from "./api.js";
-import { DashboardPanel } from "./dashboard.js";
+import { DashboardPanel, DescriptorForm } from "./dashboard.js";
 import {
   HOLD_ALWAYS, HOLD_EVENT, KIND_NAMES, MEASUREMENT_KINDS, TRACK_KINDS, annotationFrame, apply, isClosed,
   itemMatrix, measurement, sceneBounds,
@@ -47,6 +47,8 @@ export class AnalysisView {
     this.undoStack = [];
     this.redoStack = [];
     this.selectedEventId = null;
+    this.editingEvent = false;  // the dashboard shows the selected event's descriptors
+    this.sheet = null;          // descriptor popup shown after tagging
     this.selectedDrawingId = null;
     this.recordings = new Map(); // element id -> {element, start}
     this.drawMode = false;
@@ -256,6 +258,7 @@ export class AnalysisView {
   }
 
   reset() {
+    this.sheet?.close(false);
     this.setVoice(false);
     this.save.flush();
     this.player?.stopClips();
@@ -270,6 +273,7 @@ export class AnalysisView {
   }
 
   async close() {
+    this.sheet?.close(false);
     this.setVoice(false);  // the microphone never stays on outside the analysis
     this.save.flush();
     if (this.saving) await this.saving;
@@ -392,7 +396,7 @@ export class AnalysisView {
     this.renderTimeline();
     this.renderOverlay(true);
     this.renderStyleRow();
-    this.panel.showEvent(this.selectedEvent(), this.otherLocations());
+    this.panel.showEvent(this.selectedEvent(), this.otherLocations(), this.editingEvent);
   }
 
   // =============================================================================== saving
@@ -515,11 +519,84 @@ export class AnalysisView {
     this.commit(`Etiquetar «${element.label}»`, () => this.doc.events.push(event));
     this.panel.flash(element.id);
     this.showRecordings();
-    this.selectEvent(event.id, { seek: false });
     toast(`Etiquetado «${event.category}» en ${formatTime(event.start_ms)}`);
     const asks = descriptorsFor(this.doc.dashboard, event).length
       || (pitchElement(this.doc.dashboard) && applies(pitchElement(this.doc.dashboard), eventElement(this.doc.dashboard, event)));
+    if (asks && prefs.get("ask_descriptors", true)) {
+      // Like the desktop: a popup asks for its descriptors; the dashboard keeps only the events.
+      this.selectEvent(event.id, { seek: false, editing: false });
+      return this.askDescriptors(event);
+    }
+    this.selectEvent(event.id, { seek: false });
     if (asks) this.showTab("dashboard");
+    return null;
+  }
+
+  /** Popup with the event's descriptors (and position). Resolves true if saved. */
+  askDescriptors(event) {
+    return new Promise((resolve) => {
+      const state = { ...(event.qualifiers || {}) };
+      let location = event.location || null;
+      const names = descriptorsFor(this.doc.dashboard, event).map((d) => d.label);
+      const autoClose = el("input", { type: "checkbox", checked: !!prefs.get("descriptor_autoclose", false),
+        onchange: () => prefs.set("descriptor_autoclose", autoClose.checked) });
+      const others = this.otherLocations();
+      const form = new DescriptorForm(this.doc.dashboard, event, {
+        onQualifier: (name, value) => set(name, value),
+        onLocation: (x, y) => { location = [x, y]; form.show(state, location, others); },
+      });
+      const voiceLine = el("div", { class: "sheet-voice hidden" });
+      const sheet = el("div", { class: "dialog descriptor-sheet", role: "dialog", "aria-modal": "true" },
+        el("h2", {}, `${event.category} · ${formatTime(event.start_ms)}`),
+        voiceLine, form.node,
+        el("label", { class: "field check" }, autoClose, el("span", {}, "Cerrar al completar todos los descriptores")),
+        el("div", { class: "dialog-buttons" },
+          el("button", { type: "button", class: "btn", onclick: () => close(false) }, "Omitir (Esc)"),
+          el("button", { type: "button", class: "btn primary", onclick: () => close(true) }, "Guardar (Intro)")));
+      const backdrop = el("div", { class: "backdrop sheet-backdrop", tabindex: "-1" }, sheet);
+      const set = (name, value) => {
+        if (value === null || value === undefined || value === "") delete state[name];
+        else state[name] = value;
+        form.show(state, location, others);
+        if (autoClose.checked && names.length && names.every((n) => state[n] !== undefined)) {
+          setTimeout(() => close(true), 250);  // let the last choice be seen
+        }
+      };
+      const close = (save) => {
+        if (!this.sheet || this.sheet.backdrop !== backdrop) return;
+        this.sheet = null;
+        backdrop.remove();
+        const target = this.event(event.id);
+        if (save && target) {
+          const same = JSON.stringify(target.qualifiers || {}) === JSON.stringify(state)
+            && JSON.stringify(target.location || null) === JSON.stringify(location);
+          if (!same) {
+            this.commit(`Descriptores de «${event.category}»`, () => {
+              target.qualifiers = { ...state };
+              if (location) target.location = location; else delete target.location;
+            });
+          }
+        }
+        this.renderVoice();
+        resolve(save);
+      };
+      backdrop.addEventListener("keydown", (e) => {
+        e.stopPropagation();  // the analysis shortcuts wait until the popup is closed
+        const key = normalizeKey(e);
+        if (key === "Escape") { e.preventDefault(); close(false); return; }
+        if (key === "Enter") { e.preventDefault(); close(true); return; }
+        if (key === this.voiceKey()) { e.preventDefault(); this.toggleVoice(); return; }
+        for (const d of descriptorsFor(this.doc.dashboard, event)) {
+          const option = (d.options || []).find((o) => o.hotkey && o.hotkey.toUpperCase() === key);
+          if (option) { e.preventDefault(); set(d.label, state[d.label] === option.label ? null : option.label); return; }
+        }
+      });
+      this.sheet = { backdrop, event, state, set, close, names, voiceLine };
+      form.show(state, location, others);
+      document.body.append(backdrop);
+      backdrop.focus();
+      this.renderVoice();
+    });
   }
 
   cancelRecording(element) {
@@ -534,9 +611,12 @@ export class AnalysisView {
     this.timeline.set({ recordings: [...this.recordings.values()].map((r) => ({ start: r.start })) });
   }
 
-  selectEvent(id, { seek = true } = {}) {
+  /** `editing`: show its descriptors on the dashboard (false for a just-tagged event whose
+   *  descriptors are asked in the popup: it stays selected, the dashboard stays clean). */
+  selectEvent(id, { seek = true, editing = true } = {}) {
     this.selectedEventId = id;
     const event = this.event(id);
+    this.editingEvent = !!event && editing;
     if (event && seek) {
       this.player.stopClips();
       this.player.pause();
@@ -545,7 +625,7 @@ export class AnalysisView {
     this.renderEventBar();
     this.renderEvents();
     this.timeline.set({ selectedId: id });
-    this.panel.showEvent(event, this.otherLocations());
+    this.panel.showEvent(event, this.otherLocations(), this.editingEvent);
   }
 
   setQualifier(name, value) {
@@ -970,7 +1050,7 @@ export class AnalysisView {
       this.recordings.clear();
       this.commit(`Usar el tablero «${dashboard.name}»`, () => { this.doc.dashboard = dashboard; });
       this.panel.setDashboard(dashboard);
-      this.panel.showEvent(this.selectedEvent(), this.otherLocations());
+      this.panel.showEvent(this.selectedEvent(), this.otherLocations(), this.editingEvent);
     } catch (err) {
       toast(err.message, { error: true });
     }
@@ -985,6 +1065,7 @@ export class AnalysisView {
         { name: "after", label: "Clip de eventos puntuales: segundos después", type: "number", step: "0.5", min: "0", value: s.point_after_ms / 1000, inputmode: "decimal" },
         { name: "seek", label: "Salto de los botones ⏪ ⏩ (segundos)", type: "number", step: "1", min: "1", value: prefs.get("seek_step_s", 5), inputmode: "decimal" },
         { name: "pause", label: "Pausar el vídeo al etiquetar", type: "checkbox", value: prefs.get("pause_on_tag", true) },
+        { name: "ask", label: "Mostrar la ventana de descriptores al etiquetar", type: "checkbox", value: prefs.get("ask_descriptors", true) },
         { name: "modeKey", label: "Atajo para cambiar de modo", type: "key", value: this.modeKey(), reset: DEFAULT_MODE_KEY,
           help: "Alterna entre Estadísticas y Dibujo con el teclado del iPad.",
           validate: (key) => (key === this.voiceKey() ? `${keyLabel(key)} ya activa el dictado.` : this.modeKeyProblem(key)) },
@@ -1006,6 +1087,7 @@ export class AnalysisView {
     const num = (v, fallback) => { const n = parseFloat(String(v).replace(",", ".")); return Number.isFinite(n) && n >= 0 ? n : fallback; };
     prefs.set("seek_step_s", num(result.seek, 5) || 5);
     prefs.set("pause_on_tag", result.pause);
+    prefs.set("ask_descriptors", result.ask);
     const before = Math.round(num(result.before, 3) * 1000), after = Math.round(num(result.after, 3) * 1000);
     if (before !== s.point_before_ms || after !== s.point_after_ms) {
       this.commit("Márgenes de los clips", () => {
@@ -1061,8 +1143,15 @@ export class AnalysisView {
     this.voiceButton.title = this.voiceOn ? `Dejar de escuchar (${key})`
       : `Dictado por voz (${key}): di un evento del tablero, sus descriptores y «listo»; «pausa», «continuar», «fin», «deshacer»`;
     this.voiceHint.classList.toggle("hidden", !this.voiceOn);
+    if (this.sheet) {
+      this.sheet.voiceLine.classList.toggle("hidden", !this.voiceOn);
+      if (this.voiceOn) {
+        this.sheet.voiceLine.replaceChildren(el("span", { class: "mode-dot" }),
+          el("span", {}, text || "Escuchando: di las opciones y «listo» (o «cancelar»)"));
+      }
+    }
     if (!this.voiceOn) return;
-    const editing = this.selectedEvent();
+    const editing = this.editingEvent ? this.selectedEvent() : null;
     const help = text || (editing ? `Di los descriptores de «${editing.category}» y «listo»`
       : this.recordings.size ? "Di un evento, o «fin» para terminar la grabación"
       : "Escuchando: di un evento, «pausa» o «continuar»");
@@ -1081,7 +1170,8 @@ export class AnalysisView {
     const start = this.speechStartMs ?? this.player.time;
     this.speechStartMs = null;
     const dashboard = this.doc.dashboard;
-    const editing = this.selectedEvent();
+    const sheet = this.sheet;   // the descriptor popup takes what is said, like the desktop's dialog
+    const editing = sheet ? sheet.event : this.editingEvent ? this.selectedEvent() : null;
     const descriptors = editing ? descriptorsFor(dashboard, editing).map((d) => ({
       name: d.label, options: (d.options || []).map((o) => o.label), kind: d.display,
       min: d.min_value ?? 0, max: d.max_value ?? 15,
@@ -1089,8 +1179,8 @@ export class AnalysisView {
     let actions;
     try {
       ({ actions } = await api.interpretVoice({
-        text, descriptors, filled: editing ? Object.keys(editing.qualifiers || {}) : [],
-        events: (dashboard?.elements || []).filter(isEventElement).map((e) => e.label),
+        text, descriptors, filled: sheet ? Object.keys(sheet.state) : editing ? Object.keys(editing.qualifiers || {}) : [],
+        events: sheet ? [] : (dashboard?.elements || []).filter(isEventElement).map((e) => e.label),
       }));
     } catch (error) {
       toast(error.message, { error: true });
@@ -1109,9 +1199,12 @@ export class AnalysisView {
         break; // later words are about the event just tagged, or stale
       }
       if (action.kind === "choose" || action.kind === "clear") {
-        if (this.selectedEvent()) this.setQualifier(action.name, action.kind === "clear" ? null : action.value);
+        const value = action.kind === "clear" ? null : action.value;
+        if (this.sheet) this.sheet.set(action.name, value);
+        else if (this.selectedEvent()) this.setQualifier(action.name, value);
       } else if (action.kind === "accept" || action.kind === "cancel") {
-        this.finishVoiceEvent();
+        if (this.sheet) this.sheet.close(action.kind === "accept");
+        else this.finishVoiceEvent();
         break;
       } else if (action.kind === "pause") {
         this.player.pause();
@@ -1126,7 +1219,11 @@ export class AnalysisView {
 
   tagByVoice(element, start) {
     const wasPlaying = this.player.playing;
-    this.tag(element, start);
+    const popup = this.tag(element, start);
+    if (popup) {  // descriptors asked in the popup: once it closes, the video goes on
+      popup.then(() => { if (wasPlaying && !this.player.playing) this.player.play(); });
+      return;
+    }
     const event = this.selectedEvent();
     const asks = event && event.category === element.label && descriptorsFor(this.doc.dashboard, event).length;
     if (asks) {
