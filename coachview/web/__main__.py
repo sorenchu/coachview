@@ -78,7 +78,13 @@ def main(argv=None) -> int:
         print("El dictado por voz en el iPad necesita HTTPS: arranca con --https.")
     if not args.password:
         print("Aviso: sin contraseña; cualquiera en tu red puede entrar (usa --password).")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", timeout_keep_alive=30, **ssl)
+    if ssl:
+        # Same port: https:// is served, and http:// (old links, Home Screen icons) is redirected to it.
+        from .frontdoor import serve
+        serve(app, args.host, args.port, default_host=f"{hosts[0] if hosts else 'localhost'}:{args.port}",
+              log_level="warning", timeout_keep_alive=30, **ssl)
+    else:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning", timeout_keep_alive=30)
     return 0
 
 

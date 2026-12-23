@@ -202,5 +202,15 @@ class VoiceAndCertificateTest(unittest.TestCase):
         self.assertIn("OK", check.stdout)
 
 
+class FrontDoorTest(unittest.TestCase):
+    def test_http_is_redirected_to_https(self):
+        from coachview.web.frontdoor import redirect_response
+        response = redirect_response(b"GET /#/video/1?x=2 HTTP/1.1\r\nHost: 192.168.1.5:8000\r\n\r\n", "fallback:8000")
+        self.assertTrue(response.startswith(b"HTTP/1.1 301"))
+        self.assertIn(b"Location: https://192.168.1.5:8000/#/video/1?x=2\r\n", response)
+        # Without a Host header (or with a broken one) it goes to the server's own address.
+        self.assertIn(b"Location: https://fallback:8000/\r\n", redirect_response(b"GET / HTTP/1.0\r\n\r\n", "fallback:8000"))
+
+
 if __name__ == "__main__":
     unittest.main()
